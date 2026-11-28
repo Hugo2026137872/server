@@ -2,14 +2,18 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import html
+import json
 import os
+import re
 import secrets
 import sqlite3
 from typing import Any, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 import jwt
 from pydantic import BaseModel, Field
 
@@ -57,6 +61,8 @@ def init_db() -> None:
                 email TEXT NOT NULL UNIQUE,
                 password_hash TEXT NOT NULL,
                 salt TEXT NOT NULL,
+                api_key_hash TEXT NULL,
+                api_key_prefix TEXT NULL,
                 created_at TEXT NOT NULL
             );
 
@@ -68,11 +74,31 @@ def init_db() -> None:
                 a REAL NOT NULL DEFAULT 1.0,
                 b REAL NOT NULL DEFAULT 1.0,
                 c REAL NOT NULL DEFAULT 0.0,
+                params_json TEXT NOT NULL DEFAULT '{}',
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
             """
         )
+
+        # Safe migration for existing users & equations tables
+        user_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "api_key_hash" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN api_key_hash TEXT NULL")
+        if "api_key_prefix" not in user_cols:
+            conn.execute("ALTER TABLE users ADD COLUMN api_key_prefix TEXT NULL")
+
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(equations)").fetchall()
+        }
+        if "params_json" not in cols:
+            conn.execute(
+                "ALTER TABLE equations ADD COLUMN params_json TEXT NOT NULL DEFAULT '{}'"
+            )
 
         # Seed default equation 'eq_1' so EquationApiService.getEquation("eq_1") works immediately
         existing = conn.execute(
@@ -82,10 +108,11 @@ def init_db() -> None:
 
         if existing is None:
             now = datetime.now(timezone.utc).isoformat()
+            default_params = json.dumps({"a": 1.2, "b": 3.0, "c": 0.0})
             conn.execute(
                 """
-                INSERT INTO equations (id, user_id, title, expression, a, b, c, updated_at)
-                VALUES (?, NULL, ?, ?, ?, ?, ?, ?)
+                INSERT INTO equations (id, user_id, title, expression, a, b, c, params_json, updated_at)
+                VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     DEFAULT_EQUATION_ID,
@@ -94,6 +121,7 @@ def init_db() -> None:
                     1.2,
                     3.0,
                     0.0,
+                    default_params,
                     now,
                 ),
             )
@@ -123,6 +151,15 @@ def hash_password(password: str, salt: Optional[str] = None) -> tuple[str, str]:
 def verify_password(password: str, stored_hash: str, salt: str) -> bool:
     computed_hash, _ = hash_password(password, salt)
     return hmac.compare_digest(computed_hash, stored_hash)
+
+
+def hash_api_key(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def generate_api_key() -> tuple[str, str, str]:
+    raw_key = f"eqk_{secrets.token_urlsafe(24)}"
+    return raw_key, hash_api_key(raw_key), raw_key[:12]
 
 
 def create_access_token(user_id: str, username: str) -> str:
@@ -212,6 +249,56 @@ class AuthResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserResponse
+    api_key: Optional[str] = None
+
+
+class ApiKeyResponse(BaseModel):
+    api_key: str
+    api_key_prefix: str
+
+
+RESERVED_IDENTIFIERS = {
+    "x", "y", "z", "pi", "e",
+    "sin", "cos", "tan", "sqrt", "abs", "exp", "ln", "log",
+    "floor", "ceil", "pdx", "pdy", "grad",
+}
+
+
+def extract_variables(expression: str) -> list[str]:
+    """Extracts all parameter/variable names other than x, y, z, constants, and math functions."""
+    tokens = re.findall(r"[A-Za-z][A-Za-z0-9_]*", expression or "")
+    found = {
+        tok.lower()
+        for tok in tokens
+        if tok.lower() not in RESERVED_IDENTIFIERS
+    }
+    return sorted(found)
+
+
+def build_effective_params(
+    expression: str,
+    params: Optional[dict[str, float]] = None,
+    a: float = 1.0,
+    b: float = 1.0,
+    c: float = 0.0,
+) -> dict[str, float]:
+    normalized = {k.lower(): float(v) for k, v in (params or {}).items()}
+    var_names = extract_variables(expression)
+    if not var_names:
+        return {}
+    result: dict[str, float] = {}
+    for name in var_names:
+        if name in normalized:
+            result[name] = normalized[name]
+        elif name == "a":
+            result[name] = float(a)
+        elif name == "b":
+            result[name] = float(b)
+        elif name == "c":
+            result[name] = float(c)
+        else:
+            result[name] = 1.0
+    return result
 
 
 class CreateEquationRequest(BaseModel):
@@ -220,6 +307,7 @@ class CreateEquationRequest(BaseModel):
     a: float = 1.0
     b: float = 1.0
     c: float = 0.0
+    params: dict[str, float] = Field(default_factory=dict)
 
 
 class UpdateEquationRequest(BaseModel):
@@ -228,6 +316,25 @@ class UpdateEquationRequest(BaseModel):
     a: float = 1.0
     b: float = 1.0
     c: float = 0.0
+    params: dict[str, float] = Field(default_factory=dict)
+
+
+class UpdateVariablesRequest(BaseModel):
+    variables: dict[str, float] = Field(default_factory=dict)
+    api_key: Optional[str] = None
+
+
+class SingleVariableUpdateRequest(BaseModel):
+    value: float
+    api_key: Optional[str] = None
+
+
+class EquationVariablesResponse(BaseModel):
+    equationId: str
+    title: str
+    expression: str
+    variables: dict[str, float]
+    updatedAt: str
 
 
 class EquationResponse(BaseModel):
@@ -237,12 +344,33 @@ class EquationResponse(BaseModel):
     a: float
     b: float
     c: float
+    params: dict[str, float] = Field(default_factory=dict)
     pointsOfInterest: list[dict[str, Any]] = []
     ownerId: Optional[str] = None
     updatedAt: str
 
 
+def _parse_params_json(raw: Optional[str]) -> dict[str, float]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return {str(k).lower(): float(v) for k, v in parsed.items()}
+    except Exception:
+        pass
+    return {}
+
+
 def row_to_equation(row: sqlite3.Row) -> EquationResponse:
+    raw_params = _parse_params_json(row["params_json"] if "params_json" in row.keys() else None)
+    effective_params = build_effective_params(
+        expression=row["expression"],
+        params=raw_params,
+        a=float(row["a"]),
+        b=float(row["b"]),
+        c=float(row["c"]),
+    )
     return EquationResponse(
         id=row["id"],
         title=row["title"],
@@ -250,6 +378,7 @@ def row_to_equation(row: sqlite3.Row) -> EquationResponse:
         a=float(row["a"]),
         b=float(row["b"]),
         c=float(row["c"]),
+        params=effective_params,
         pointsOfInterest=[],
         ownerId=row["user_id"],
         updatedAt=row["updated_at"],
@@ -278,6 +407,7 @@ def register(body: RegisterRequest) -> AuthResponse:
         raise HTTPException(status_code=400, detail="Email inválido.")
 
     pwd_hash, salt = hash_password(body.password)
+    raw_api_key, api_key_hash, api_key_prefix = generate_api_key()
     user_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc).isoformat()
 
@@ -294,10 +424,10 @@ def register(body: RegisterRequest) -> AuthResponse:
 
         conn.execute(
             """
-            INSERT INTO users (id, username, email, password_hash, salt, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO users (id, username, email, password_hash, salt, api_key_hash, api_key_prefix, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (user_id, username, email, pwd_hash, salt, now),
+            (user_id, username, email, pwd_hash, salt, api_key_hash, api_key_prefix, now),
         )
         conn.commit()
 
@@ -305,6 +435,7 @@ def register(body: RegisterRequest) -> AuthResponse:
     return AuthResponse(
         access_token=token,
         user=UserResponse(id=user_id, username=username, email=email, createdAt=now),
+        api_key=raw_api_key,
     )
 
 
@@ -355,6 +486,18 @@ def get_me(current_user: dict[str, Any] = Depends(require_user)) -> UserResponse
     )
 
 
+@router.post("/auth/api-key/rotate", response_model=ApiKeyResponse)
+def rotate_api_key(current_user: dict[str, Any] = Depends(require_user)) -> ApiKeyResponse:
+    raw_api_key, api_key_hash, api_key_prefix = generate_api_key()
+    with closing(get_connection()) as conn:
+        conn.execute(
+            "UPDATE users SET api_key_hash = ?, api_key_prefix = ? WHERE id = ?",
+            (api_key_hash, api_key_prefix, current_user["id"]),
+        )
+        conn.commit()
+    return ApiKeyResponse(api_key=raw_api_key, api_key_prefix=api_key_prefix)
+
+
 # --- Equations CRUD Endpoints ---
 
 @router.get("/equations", response_model=list[EquationResponse])
@@ -378,9 +521,36 @@ def list_equations(
     return [row_to_equation(r) for r in rows]
 
 
+def _verify_owner_or_api_key(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    current_user: Optional[dict[str, Any]],
+    api_key: Optional[str],
+) -> None:
+    if row["user_id"] is None:
+        return
+    if current_user is not None and row["user_id"] == current_user["id"]:
+        return
+    cleaned_key = (api_key or "").strip()
+    if cleaned_key:
+        owner = conn.execute(
+            "SELECT api_key_hash FROM users WHERE id = ?",
+            (row["user_id"],),
+        ).fetchone()
+        if owner is not None and owner["api_key_hash"]:
+            if hmac.compare_digest(hash_api_key(cleaned_key), owner["api_key_hash"]):
+                return
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="API key inválida.",
+    )
+
+
 @router.get("/equations/{equation_id}", response_model=EquationResponse)
 def get_equation(
     equation_id: str,
+    api_key: Optional[str] = Query(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ) -> EquationResponse:
     with closing(get_connection()) as conn:
@@ -389,12 +559,10 @@ def get_equation(
             (equation_id,),
         ).fetchone()
 
-    if row is None:
-        raise HTTPException(status_code=404, detail="Equação não encontrada.")
+        if row is None:
+            raise HTTPException(status_code=404, detail="Equação não encontrada.")
 
-    if row["user_id"] is not None:
-        if current_user is None or row["user_id"] != current_user["id"]:
-            raise HTTPException(status_code=403, detail="Sem permissão para aceder a esta equação.")
+        _verify_owner_or_api_key(conn, row, current_user, api_key or x_api_key)
 
     return row_to_equation(row)
 
@@ -408,14 +576,38 @@ def create_equation(
     title = (body.title or f"z = f(x, y) = {expr}").strip()
     eq_id = f"eq_{uuid.uuid4().hex[:10]}"
     now = datetime.now(timezone.utc).isoformat()
+    effective_params = build_effective_params(expr, body.params, body.a, body.b, body.c)
+    a_val = effective_params.get("a", body.a)
+    b_val = effective_params.get("b", body.b)
+    c_val = effective_params.get("c", body.c)
 
     with closing(get_connection()) as conn:
+        conflict = conn.execute(
+            "SELECT id FROM equations WHERE user_id = ? AND LOWER(title) = LOWER(?)",
+            (current_user["id"], title),
+        ).fetchone()
+        if conflict is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Já existe uma equação com o nome '{title}'. Escolha outro nome.",
+            )
+
         conn.execute(
             """
-            INSERT INTO equations (id, user_id, title, expression, a, b, c, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO equations (id, user_id, title, expression, a, b, c, params_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (eq_id, current_user["id"], title, expr, body.a, body.b, body.c, now),
+            (
+                eq_id,
+                current_user["id"],
+                title,
+                expr,
+                a_val,
+                b_val,
+                c_val,
+                json.dumps(effective_params),
+                now,
+            ),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM equations WHERE id = ?", (eq_id,)).fetchone()
@@ -432,6 +624,10 @@ def update_equation(
 ) -> EquationResponse:
     expr = body.expression.strip()
     now = datetime.now(timezone.utc).isoformat()
+    effective_params = build_effective_params(expr, body.params, body.a, body.b, body.c)
+    a_val = effective_params.get("a", body.a)
+    b_val = effective_params.get("b", body.b)
+    c_val = effective_params.get("c", body.c)
 
     with closing(get_connection()) as conn:
         row = conn.execute(
@@ -440,15 +636,24 @@ def update_equation(
         ).fetchone()
 
         if row is None:
-            # Auto-create if updating a known slot like 'eq_1'
             owner_id = current_user["id"] if (current_user and equation_id != DEFAULT_EQUATION_ID) else None
             title = (body.title or f"z = f(x, y) = {expr}").strip()
             conn.execute(
                 """
-                INSERT INTO equations (id, user_id, title, expression, a, b, c, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO equations (id, user_id, title, expression, a, b, c, params_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (equation_id, owner_id, title, expr, body.a, body.b, body.c, now),
+                (
+                    equation_id,
+                    owner_id,
+                    title,
+                    expr,
+                    a_val,
+                    b_val,
+                    c_val,
+                    json.dumps(effective_params),
+                    now,
+                ),
             )
             conn.commit()
             created = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
@@ -459,18 +664,312 @@ def update_equation(
                 raise HTTPException(status_code=403, detail="Sem permissão para editar esta equação.")
 
         title = (body.title or f"z = f(x, y) = {expr}").strip()
+        if row["user_id"] is not None:
+            conflict = conn.execute(
+                "SELECT id FROM equations WHERE user_id = ? AND LOWER(title) = LOWER(?) AND id != ?",
+                (row["user_id"], title, equation_id),
+            ).fetchone()
+            if conflict is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Já existe uma equação com o nome '{title}'. Escolha outro nome.",
+                )
+
         conn.execute(
             """
             UPDATE equations
-            SET title = ?, expression = ?, a = ?, b = ?, c = ?, updated_at = ?
+            SET title = ?, expression = ?, a = ?, b = ?, c = ?, params_json = ?, updated_at = ?
             WHERE id = ?
             """,
-            (title, expr, body.a, body.b, body.c, now, equation_id),
+            (title, expr, a_val, b_val, c_val, json.dumps(effective_params), now, equation_id),
         )
         conn.commit()
         updated = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
 
     return row_to_equation(updated)
+
+
+# --- Dynamic Non-(x, y) Variables Control API ---
+
+def _get_equation_for_variable_access(
+    conn: sqlite3.Connection,
+    equation_id: str,
+    current_user: Optional[dict[str, Any]],
+    api_key: Optional[str],
+) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Equação não encontrada.")
+    _verify_owner_or_api_key(conn, row, current_user, api_key)
+    return row
+
+
+@router.get("/equations/{equation_id}/variables", response_model=EquationVariablesResponse)
+def get_equation_variables(
+    equation_id: str,
+    api_key: Optional[str] = Query(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> EquationVariablesResponse:
+    with closing(get_connection()) as conn:
+        row = _get_equation_for_variable_access(conn, equation_id, current_user, api_key or x_api_key)
+    eq = row_to_equation(row)
+    return EquationVariablesResponse(
+        equationId=eq.id,
+        title=eq.title,
+        expression=eq.expression,
+        variables=eq.params,
+        updatedAt=eq.updatedAt,
+    )
+
+
+def _apply_variable_updates(
+    equation_id: str,
+    updates: dict[str, float],
+    current_user: Optional[dict[str, Any]],
+    api_key: Optional[str],
+) -> EquationResponse:
+    now = datetime.now(timezone.utc).isoformat()
+    with closing(get_connection()) as conn:
+        row = _get_equation_for_variable_access(conn, equation_id, current_user, api_key)
+        eq = row_to_equation(row)
+        merged = dict(eq.params)
+        for k, v in updates.items():
+            key = k.strip().lower()
+            if key in {"x", "y", "z", "pi", "e"} or not key:
+                continue
+            merged[key] = float(v)
+
+        a_val = merged.get("a", eq.a)
+        b_val = merged.get("b", eq.b)
+        c_val = merged.get("c", eq.c)
+        conn.execute(
+            """
+            UPDATE equations
+            SET a = ?, b = ?, c = ?, params_json = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (a_val, b_val, c_val, json.dumps(merged), now, equation_id),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
+    return row_to_equation(updated)
+
+
+@router.patch("/equations/{equation_id}/variables", response_model=EquationResponse)
+@router.put("/equations/{equation_id}/variables", response_model=EquationResponse)
+def update_equation_variables(
+    equation_id: str,
+    body: UpdateVariablesRequest,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> EquationResponse:
+    return _apply_variable_updates(equation_id, body.variables, current_user, body.api_key or x_api_key)
+
+
+@router.patch("/equations/{equation_id}/variables/{var_name}", response_model=EquationResponse)
+@router.put("/equations/{equation_id}/variables/{var_name}", response_model=EquationResponse)
+def update_single_equation_variable(
+    equation_id: str,
+    var_name: str,
+    body: SingleVariableUpdateRequest,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> EquationResponse:
+    clean_name = var_name.strip().lower()
+    if clean_name in {"x", "y", "z", "pi", "e"} or not clean_name:
+        raise HTTPException(
+            status_code=400,
+            detail=f"A variável '{var_name}' não pode ser alterada.",
+        )
+    return _apply_variable_updates(equation_id, {clean_name: body.value}, current_user, body.api_key or x_api_key)
+
+
+@router.get("/equations/{equation_id}/control", response_class=HTMLResponse)
+def equation_variables_control_page(
+    equation_id: str,
+    api_key: Optional[str] = Query(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> HTMLResponse:
+    effective_key = api_key or x_api_key
+    with closing(get_connection()) as conn:
+        row = _get_equation_for_variable_access(conn, equation_id, current_user, effective_key)
+    return _render_control_html(row_to_equation(row), effective_key or "")
+
+
+def _render_control_html(eq: EquationResponse, initial_api_key: str = "") -> HTMLResponse:
+    safe_title = html.escape(eq.title)
+    safe_expr = html.escape(eq.expression)
+    vars_json = json.dumps(eq.params)
+    page = f"""<!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Controlo 3D — {safe_title}</title>
+  <style>
+    body {{ font-family: system-ui, sans-serif; max-width: 560px; margin: 2rem auto; padding: 0 1rem; background: #11141a; color: #f1f5f9; }}
+    .card {{ background: #1c222d; border-radius: 14px; padding: 1.25rem; box-shadow: 0 6px 20px rgba(0,0,0,.35); }}
+    .expr {{ font-family: monospace; background: #0f131a; padding: .65rem .85rem; border-radius: 8px; overflow-x: auto; color: #7dd3fc; }}
+    .row {{ display: grid; grid-template-columns: 60px 1fr 84px; gap: .75rem; align-items: center; margin-top: 1rem; }}
+    input[type=number], input[type=password] {{ background: #0f131a; color: #fff; border: 1px solid #334155; border-radius: 6px; padding: .4rem; }}
+    .keybox {{ width: 100%; box-sizing: border-box; margin-top: .75rem; }}
+    .status {{ margin-top: 1rem; font-size: .85rem; color: #94a3b8; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>{safe_title}</h2>
+    <div class="expr">z = f(x, y) = {safe_expr}</div>
+    <input id="apiKeyInput" class="keybox" type="password" placeholder="API Key (eqk_...)" value="{html.escape(initial_api_key)}" />
+    <div id="controls"></div>
+    <div id="status" class="status">Pronto</div>
+  </div>
+  <script>
+    const eqId = {json.dumps(eq.id)};
+    const vars = {vars_json};
+    const root = document.getElementById('controls');
+    const statusEl = document.getElementById('status');
+    const apiKeyInput = document.getElementById('apiKeyInput');
+    let timer = null;
+    function pushUpdates() {{
+      clearTimeout(timer);
+      timer = setTimeout(async () => {{
+        statusEl.textContent = 'A atualizar...';
+        const res = await fetch('/equations/' + encodeURIComponent(eqId) + '/variables', {{
+          method: 'PATCH',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{ api_key: apiKeyInput.value.trim(), variables: vars }})
+        }});
+        statusEl.textContent = res.ok ? 'Atualizado (' + new Date().toLocaleTimeString() + ')' : 'Erro: ' + res.status;
+      }}, 80);
+    }}
+    const keys = Object.keys(vars);
+    if (keys.length === 0) {{
+      root.innerHTML = '<p class="status">Esta equação não tem variáveis além de x e y.</p>';
+    }} else {{
+      keys.forEach((k) => {{
+        const row = document.createElement('div');
+        row.className = 'row';
+        const val = Number(vars[k]);
+        const range = document.createElement('input');
+        range.type = 'range'; range.min = -10; range.max = 10; range.step = 0.1; range.value = val;
+        const num = document.createElement('input');
+        num.type = 'number'; num.step = 'any'; num.value = val;
+        range.oninput = () => {{ vars[k] = parseFloat(range.value); num.value = range.value; pushUpdates(); }};
+        num.oninput = () => {{ const n = parseFloat(num.value); if (!Number.isNaN(n)) {{ vars[k] = n; range.value = n; pushUpdates(); }} }};
+        const lbl = document.createElement('strong');
+        lbl.textContent = k;
+        row.append(lbl, range, num);
+        root.appendChild(row);
+      }});
+    }}
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=page)
+
+
+def _get_equation_by_username_and_name(
+    conn: sqlite3.Connection,
+    username: str,
+    equation_name: str,
+    current_user: Optional[dict[str, Any]],
+    api_key: Optional[str],
+) -> sqlite3.Row:
+    row = conn.execute(
+        """
+        SELECT e.* FROM equations e
+        JOIN users u ON e.user_id = u.id
+        WHERE LOWER(u.username) = LOWER(?) AND LOWER(e.title) = LOWER(?)
+        """,
+        (username.strip(), equation_name.strip()),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Equação '{equation_name}' não encontrada para o utilizador '{username}'.",
+        )
+    _verify_owner_or_api_key(conn, row, current_user, api_key)
+    return row
+
+
+@router.get("/users/{username}/equations/{equation_name}/variables", response_model=EquationVariablesResponse)
+@router.get("/{username}/{equation_name}/variables", response_model=EquationVariablesResponse)
+def get_equation_variables_by_name(
+    username: str,
+    equation_name: str,
+    api_key: Optional[str] = Query(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> EquationVariablesResponse:
+    with closing(get_connection()) as conn:
+        row = _get_equation_by_username_and_name(conn, username, equation_name, current_user, api_key or x_api_key)
+    eq = row_to_equation(row)
+    return EquationVariablesResponse(
+        equationId=eq.id,
+        title=eq.title,
+        expression=eq.expression,
+        variables=eq.params,
+        updatedAt=eq.updatedAt,
+    )
+
+
+@router.patch("/users/{username}/equations/{equation_name}/variables", response_model=EquationResponse)
+@router.put("/users/{username}/equations/{equation_name}/variables", response_model=EquationResponse)
+@router.patch("/{username}/{equation_name}/variables", response_model=EquationResponse)
+@router.put("/{username}/{equation_name}/variables", response_model=EquationResponse)
+def update_equation_variables_by_name(
+    username: str,
+    equation_name: str,
+    body: UpdateVariablesRequest,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> EquationResponse:
+    effective_key = body.api_key or x_api_key
+    with closing(get_connection()) as conn:
+        row = _get_equation_by_username_and_name(conn, username, equation_name, current_user, effective_key)
+    return _apply_variable_updates(row["id"], body.variables, current_user, effective_key)
+
+
+@router.patch("/users/{username}/equations/{equation_name}/variables/{var_name}", response_model=EquationResponse)
+@router.put("/users/{username}/equations/{equation_name}/variables/{var_name}", response_model=EquationResponse)
+@router.patch("/{username}/{equation_name}/variables/{var_name}", response_model=EquationResponse)
+@router.put("/{username}/{equation_name}/variables/{var_name}", response_model=EquationResponse)
+def update_single_equation_variable_by_name(
+    username: str,
+    equation_name: str,
+    var_name: str,
+    body: SingleVariableUpdateRequest,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> EquationResponse:
+    clean_name = var_name.strip().lower()
+    if clean_name in {"x", "y", "z", "pi", "e"} or not clean_name:
+        raise HTTPException(
+            status_code=400,
+            detail=f"A variável '{var_name}' não pode ser alterada.",
+        )
+    effective_key = body.api_key or x_api_key
+    with closing(get_connection()) as conn:
+        row = _get_equation_by_username_and_name(conn, username, equation_name, current_user, effective_key)
+    return _apply_variable_updates(row["id"], {clean_name: body.value}, current_user, effective_key)
+
+
+@router.get("/users/{username}/equations/{equation_name}/control", response_class=HTMLResponse)
+@router.get("/{username}/{equation_name}/control", response_class=HTMLResponse)
+def equation_variables_control_page_by_name(
+    username: str,
+    equation_name: str,
+    api_key: Optional[str] = Query(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> HTMLResponse:
+    effective_key = api_key or x_api_key
+    with closing(get_connection()) as conn:
+        row = _get_equation_by_username_and_name(conn, username, equation_name, current_user, effective_key)
+    return _render_control_html(row_to_equation(row), effective_key or "")
 
 
 @router.delete("/equations/{equation_id}", status_code=status.HTTP_204_NO_CONTENT)
