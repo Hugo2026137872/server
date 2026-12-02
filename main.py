@@ -497,7 +497,6 @@ def rotate_api_key(current_user: dict[str, Any] = Depends(require_user)) -> ApiK
         conn.commit()
     return ApiKeyResponse(api_key=raw_api_key, api_key_prefix=api_key_prefix)
 
-
 # --- Equations CRUD Endpoints ---
 
 @router.get("/equations", response_model=list[EquationResponse])
