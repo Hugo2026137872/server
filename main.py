@@ -1,10 +1,13 @@
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import html
 import json
+import logging
+import math
 import os
+from pathlib import Path
 import re
 import secrets
 import sqlite3
@@ -17,24 +20,39 @@ from fastapi.responses import HTMLResponse
 import jwt
 from pydantic import BaseModel, Field
 
-DB_PATH = os.getenv("EQUATIONS_DB_PATH", "equations.db")
+logger = logging.getLogger(__name__)
+
+DB_PATH = os.getenv(
+    "EQUATIONS_DB_PATH",
+    str(Path(__file__).resolve().parent.parent / "equations.db"),
+)
 JWT_SECRET = os.getenv("JWT_SECRET", "change-this-secret-in-production-projeto-grupo")
+if not os.getenv("JWT_SECRET"):
+    logger.warning("JWT_SECRET is not set; using fallback development secret.")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 72
 
 DEFAULT_EQUATION_ID = "eq_1"
 DEFAULT_EXPRESSION = "a * cos(b * sqrt(x^2 + y^2)) * exp(-0.35 * (x^2 + y^2)) + c"
 
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    yield
+
+
 app = FastAPI(
     title="Projeto Grupo — 3D AR Equations API",
     version="1.0.0",
-    description="REST API for user authentication and 3D mathematical equation CRUD."
+    description="REST API for user authentication and 3D mathematical equation CRUD.",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -126,11 +144,6 @@ def init_db() -> None:
                 ),
             )
         conn.commit()
-
-
-@app.on_event("startup")
-def on_startup() -> None:
-    init_db()
 
 
 # ---------------------------------------------------------------------------
@@ -635,7 +648,11 @@ def update_equation(
         ).fetchone()
 
         if row is None:
-            owner_id = current_user["id"] if (current_user and equation_id != DEFAULT_EQUATION_ID) else None
+            if current_user is None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Autenticação obrigatória para criar equações.",
+                )
             title = (body.title or f"z = f(x, y) = {expr}").strip()
             conn.execute(
                 """
@@ -644,7 +661,7 @@ def update_equation(
                 """,
                 (
                     equation_id,
-                    owner_id,
+                    current_user["id"],
                     title,
                     expr,
                     a_val,
@@ -662,7 +679,7 @@ def update_equation(
             if current_user is None or row["user_id"] != current_user["id"]:
                 raise HTTPException(status_code=403, detail="Sem permissão para editar esta equação.")
 
-        title = (body.title or f"z = f(x, y) = {expr}").strip()
+        title = body.title.strip() if (body.title and body.title.strip()) else row["title"]
         if row["user_id"] is not None:
             conflict = conn.execute(
                 "SELECT id FROM equations WHERE user_id = ? AND LOWER(title) = LOWER(?) AND id != ?",
@@ -735,9 +752,15 @@ def _apply_variable_updates(
         merged = dict(eq.params)
         for k, v in updates.items():
             key = k.strip().lower()
-            if key in {"x", "y", "z", "pi", "e"} or not key:
+            if not key or key in RESERVED_IDENTIFIERS:
                 continue
-            merged[key] = float(v)
+            val = float(v)
+            if not math.isfinite(val):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Valor inválido para a variável '{key}'.",
+                )
+            merged[key] = val
 
         a_val = merged.get("a", eq.a)
         b_val = merged.get("b", eq.b)
@@ -776,10 +799,15 @@ def update_single_equation_variable(
     current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ) -> EquationResponse:
     clean_name = var_name.strip().lower()
-    if clean_name in {"x", "y", "z", "pi", "e"} or not clean_name:
+    if not clean_name or clean_name in RESERVED_IDENTIFIERS:
         raise HTTPException(
             status_code=400,
             detail=f"A variável '{var_name}' não pode ser alterada.",
+        )
+    if not math.isfinite(body.value):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Valor inválido para a variável '{var_name}'.",
         )
     return _apply_variable_updates(equation_id, {clean_name: body.value}, current_user, body.api_key or x_api_key)
 
@@ -828,6 +856,7 @@ def _render_control_html(eq: EquationResponse, initial_api_key: str = "") -> HTM
   <script>
     const eqId = {json.dumps(eq.id)};
     const vars = {vars_json};
+    const apiPrefix = window.location.pathname.startsWith('/api/') ? '/api' : '';
     const root = document.getElementById('controls');
     const statusEl = document.getElementById('status');
     const apiKeyInput = document.getElementById('apiKeyInput');
@@ -836,12 +865,16 @@ def _render_control_html(eq: EquationResponse, initial_api_key: str = "") -> HTM
       clearTimeout(timer);
       timer = setTimeout(async () => {{
         statusEl.textContent = 'A atualizar...';
-        const res = await fetch('/equations/' + encodeURIComponent(eqId) + '/variables', {{
-          method: 'PATCH',
-          headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{ api_key: apiKeyInput.value.trim(), variables: vars }})
-        }});
-        statusEl.textContent = res.ok ? 'Atualizado (' + new Date().toLocaleTimeString() + ')' : 'Erro: ' + res.status;
+        try {{
+          const res = await fetch(apiPrefix + '/equations/' + encodeURIComponent(eqId) + '/variables', {{
+            method: 'PATCH',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify({{ api_key: apiKeyInput.value.trim(), variables: vars }})
+          }});
+          statusEl.textContent = res.ok ? 'Atualizado (' + new Date().toLocaleTimeString() + ')' : 'Erro: ' + res.status;
+        }} catch (e) {{
+          statusEl.textContent = 'Erro de ligação ao servidor';
+        }}
       }}, 80);
     }}
     const keys = Object.keys(vars);
@@ -853,7 +886,7 @@ def _render_control_html(eq: EquationResponse, initial_api_key: str = "") -> HTM
         row.className = 'row';
         const val = Number(vars[k]);
         const range = document.createElement('input');
-        range.type = 'range'; range.min = -10; range.max = 10; range.step = 0.1; range.value = val;
+        range.type = 'range'; range.min = Math.min(-10, val - 5); range.max = Math.max(10, val + 5); range.step = 0.1; range.value = val;
         const num = document.createElement('input');
         num.type = 'number'; num.step = 'any'; num.value = val;
         range.oninput = () => {{ vars[k] = parseFloat(range.value); num.value = range.value; pushUpdates(); }};
@@ -945,10 +978,15 @@ def update_single_equation_variable_by_name(
     current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ) -> EquationResponse:
     clean_name = var_name.strip().lower()
-    if clean_name in {"x", "y", "z", "pi", "e"} or not clean_name:
+    if not clean_name or clean_name in RESERVED_IDENTIFIERS:
         raise HTTPException(
             status_code=400,
             detail=f"A variável '{var_name}' não pode ser alterada.",
+        )
+    if not math.isfinite(body.value):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Valor inválido para a variável '{var_name}'.",
         )
     effective_key = body.api_key or x_api_key
     with closing(get_connection()) as conn:
