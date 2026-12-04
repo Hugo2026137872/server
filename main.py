@@ -812,23 +812,48 @@ def update_single_equation_variable(
     return _apply_variable_updates(equation_id, {clean_name: body.value}, current_user, body.api_key or x_api_key)
 
 
+def _parse_vars_query(vars_param: Optional[str]) -> Optional[list[str]]:
+    if vars_param is None:
+        return None
+    return [v.strip().lower() for v in vars_param.split(",") if v.strip()]
+
+
 @router.get("/equations/{equation_id}/control", response_class=HTMLResponse)
 def equation_variables_control_page(
     equation_id: str,
     api_key: Optional[str] = Query(default=None),
+    vars: Optional[str] = Query(default=None),
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ) -> HTMLResponse:
     effective_key = api_key or x_api_key
     with closing(get_connection()) as conn:
         row = _get_equation_for_variable_access(conn, equation_id, current_user, effective_key)
-    return _render_control_html(row_to_equation(row), effective_key or "")
+    return _render_control_html(
+        row_to_equation(row),
+        effective_key or "",
+        allowed_vars=_parse_vars_query(vars),
+    )
 
 
-def _render_control_html(eq: EquationResponse, initial_api_key: str = "") -> HTMLResponse:
+def _render_control_html(
+    eq: EquationResponse,
+    initial_api_key: str = "",
+    allowed_vars: Optional[list[str]] = None,
+) -> HTMLResponse:
     safe_title = html.escape(eq.title)
     safe_expr = html.escape(eq.expression)
-    vars_json = json.dumps(eq.params)
+    if allowed_vars is not None:
+        allowed_set = {a.lower() for a in allowed_vars}
+        filtered_params = {k: v for k, v in eq.params.items() if k.lower() in allowed_set}
+    else:
+        filtered_params = dict(eq.params)
+    vars_json = json.dumps(filtered_params)
+    empty_msg = (
+        "Nenhuma variável selecionada para controlo remoto."
+        if allowed_vars is not None
+        else "Esta equação não tem variáveis além de x e y."
+    )
     page = f"""<!DOCTYPE html>
 <html lang="pt">
 <head>
@@ -877,9 +902,13 @@ def _render_control_html(eq: EquationResponse, initial_api_key: str = "") -> HTM
         }}
       }}, 80);
     }}
+    const emptyMsg = {json.dumps(empty_msg)};
     const keys = Object.keys(vars);
     if (keys.length === 0) {{
-      root.innerHTML = '<p class="status">Esta equação não tem variáveis além de x e y.</p>';
+      const p = document.createElement('p');
+      p.className = 'status';
+      p.textContent = emptyMsg;
+      root.appendChild(p);
     }} else {{
       keys.forEach((k) => {{
         const row = document.createElement('div');
@@ -987,7 +1016,7 @@ def update_single_equation_variable_by_name(
         raise HTTPException(
             status_code=400,
             detail=f"Valor inválido para a variável '{var_name}'.",
-        )
+         )
     effective_key = body.api_key or x_api_key
     with closing(get_connection()) as conn:
         row = _get_equation_by_username_and_name(conn, username, equation_name, current_user, effective_key)
@@ -1000,13 +1029,18 @@ def equation_variables_control_page_by_name(
     username: str,
     equation_name: str,
     api_key: Optional[str] = Query(default=None),
+    vars: Optional[str] = Query(default=None),
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ) -> HTMLResponse:
     effective_key = api_key or x_api_key
     with closing(get_connection()) as conn:
         row = _get_equation_by_username_and_name(conn, username, equation_name, current_user, effective_key)
-    return _render_control_html(row_to_equation(row), effective_key or "")
+    return _render_control_html(
+        row_to_equation(row),
+        effective_key or "",
+        allowed_vars=_parse_vars_query(vars),
+    )
 
 
 @router.delete("/equations/{equation_id}", status_code=status.HTTP_204_NO_CONTENT)
