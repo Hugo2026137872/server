@@ -188,7 +188,7 @@ def create_access_token(user_id: str, username: str) -> str:
 
 def decode_token(token: str) -> dict[str, Any]:
     try:
-        return jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
     except jwt.ExpiredSignatureError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -199,6 +199,70 @@ def decode_token(token: str) -> dict[str, Any]:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token de autenticação inválido.",
         )
+    if payload.get("typ") == "share":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token de autenticação inválido.",
+        )
+    return payload
+
+
+def create_share_token(
+    equation_id: str,
+    allowed_vars: list[str],
+    expires_in_minutes: int = 30,
+) -> tuple[str, str]:
+    clamped_mins = max(1, min(int(expires_in_minutes), 1440))
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(minutes=clamped_mins)
+    clean_vars = sorted({
+        v.strip().lower()
+        for v in allowed_vars
+        if v.strip() and v.strip().lower() not in RESERVED_IDENTIFIERS
+    })
+    payload = {
+        "typ": "share",
+        "eq": equation_id,
+        "vars": clean_vars,
+        "iat": int(now.timestamp()),
+        "exp": int(expires_at.timestamp()),
+    }
+    token = jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+    return token, expires_at.isoformat()
+
+
+def decode_share_token_info(token: str, expected_equation_id: str) -> tuple[list[str], Optional[int]]:
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Link temporário expirado.",
+        )
+    except jwt.InvalidTokenError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token de partilha inválido.",
+        )
+    if payload.get("typ") != "share" or payload.get("eq") != expected_equation_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Token de partilha não autorizado para esta equação.",
+        )
+    raw_vars = payload.get("vars")
+    allowed = (
+        [str(v).strip().lower() for v in raw_vars if str(v).strip()]
+        if isinstance(raw_vars, list)
+        else []
+    )
+    raw_exp = payload.get("exp")
+    exp_ts = int(raw_exp) if isinstance(raw_exp, (int, float)) else None
+    return allowed, exp_ts
+
+
+def decode_share_token(token: str, expected_equation_id: str) -> list[str]:
+    allowed, _ = decode_share_token_info(token, expected_equation_id)
+    return allowed
 
 
 def get_optional_user(authorization: Optional[str] = Header(default=None)) -> Optional[dict[str, Any]]:
@@ -335,11 +399,25 @@ class UpdateEquationRequest(BaseModel):
 class UpdateVariablesRequest(BaseModel):
     variables: dict[str, float] = Field(default_factory=dict)
     api_key: Optional[str] = None
+    share_token: Optional[str] = None
 
 
 class SingleVariableUpdateRequest(BaseModel):
     value: float
     api_key: Optional[str] = None
+    share_token: Optional[str] = None
+
+
+class CreateShareTokenRequest(BaseModel):
+    allowed_vars: Optional[list[str]] = None
+    expires_in_minutes: int = Field(default=30, ge=1, le=1440)
+
+
+class ShareTokenResponse(BaseModel):
+    token: str
+    equationId: str
+    allowedVars: list[str]
+    expiresAt: str
 
 
 class EquationVariablesResponse(BaseModel):
@@ -739,21 +817,66 @@ def get_equation_variables(
     )
 
 
+@router.post("/equations/{equation_id}/share", response_model=ShareTokenResponse)
+def create_equation_share_token(
+    equation_id: str,
+    body: CreateShareTokenRequest,
+    current_user: dict[str, Any] = Depends(require_user),
+) -> ShareTokenResponse:
+    with closing(get_connection()) as conn:
+        row = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Equação não encontrada.")
+    if row["user_id"] is not None and row["user_id"] != current_user["id"]:
+        raise HTTPException(status_code=403, detail="Sem permissão para partilhar esta equação.")
+
+    eq = row_to_equation(row)
+    if body.allowed_vars is not None:
+        requested = {v.strip().lower() for v in body.allowed_vars if v.strip()}
+        effective_vars = [k for k in eq.params.keys() if k.lower() in requested]
+    else:
+        effective_vars = list(eq.params.keys())
+
+    token, expires_at = create_share_token(eq.id, effective_vars, body.expires_in_minutes)
+    return ShareTokenResponse(
+        token=token,
+        equationId=eq.id,
+        allowedVars=effective_vars,
+        expiresAt=expires_at,
+    )
+
+
 def _apply_variable_updates(
     equation_id: str,
     updates: dict[str, float],
     current_user: Optional[dict[str, Any]],
     api_key: Optional[str],
+    share_token: Optional[str] = None,
 ) -> EquationResponse:
     now = datetime.now(timezone.utc).isoformat()
     with closing(get_connection()) as conn:
-        row = _get_equation_for_variable_access(conn, equation_id, current_user, api_key)
+        row = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Equação não encontrada.")
+
+        cleaned_share = (share_token or "").strip()
+        allowed_vars_set: Optional[set[str]] = None
+        if cleaned_share:
+            allowed_vars_set = set(decode_share_token(cleaned_share, row["id"]))
+        else:
+            _verify_owner_or_api_key(conn, row, current_user, api_key)
+
         eq = row_to_equation(row)
         merged = dict(eq.params)
         for k, v in updates.items():
             key = k.strip().lower()
             if not key or key in RESERVED_IDENTIFIERS:
                 continue
+            if allowed_vars_set is not None and key not in allowed_vars_set:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Sem permissão para alterar a variável '{key}'.",
+                )
             val = float(v)
             if not math.isfinite(val):
                 raise HTTPException(
@@ -784,9 +907,16 @@ def update_equation_variables(
     equation_id: str,
     body: UpdateVariablesRequest,
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    x_share_token: Optional[str] = Header(default=None, alias="X-Share-Token"),
     current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ) -> EquationResponse:
-    return _apply_variable_updates(equation_id, body.variables, current_user, body.api_key or x_api_key)
+    return _apply_variable_updates(
+        equation_id,
+        body.variables,
+        current_user,
+        body.api_key or x_api_key,
+        share_token=body.share_token or x_share_token,
+    )
 
 
 @router.patch("/equations/{equation_id}/variables/{var_name}", response_model=EquationResponse)
@@ -796,6 +926,7 @@ def update_single_equation_variable(
     var_name: str,
     body: SingleVariableUpdateRequest,
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    x_share_token: Optional[str] = Header(default=None, alias="X-Share-Token"),
     current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ) -> EquationResponse:
     clean_name = var_name.strip().lower()
@@ -809,7 +940,13 @@ def update_single_equation_variable(
             status_code=400,
             detail=f"Valor inválido para a variável '{var_name}'.",
         )
-    return _apply_variable_updates(equation_id, {clean_name: body.value}, current_user, body.api_key or x_api_key)
+    return _apply_variable_updates(
+        equation_id,
+        {clean_name: body.value},
+        current_user,
+        body.api_key or x_api_key,
+        share_token=body.share_token or x_share_token,
+    )
 
 
 def _parse_vars_query(vars_param: Optional[str]) -> Optional[list[str]]:
@@ -821,11 +958,27 @@ def _parse_vars_query(vars_param: Optional[str]) -> Optional[list[str]]:
 @router.get("/equations/{equation_id}/control", response_class=HTMLResponse)
 def equation_variables_control_page(
     equation_id: str,
+    token: Optional[str] = Query(default=None),
     api_key: Optional[str] = Query(default=None),
     vars: Optional[str] = Query(default=None),
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ) -> HTMLResponse:
+    cleaned_share = (token or "").strip()
+    if cleaned_share:
+        with closing(get_connection()) as conn:
+            row = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Equação não encontrada.")
+        allowed_vars, exp_ts = decode_share_token_info(cleaned_share, row["id"])
+        return _render_control_html(
+            row_to_equation(row),
+            initial_api_key="",
+            allowed_vars=allowed_vars,
+            share_token=cleaned_share,
+            share_exp_ts=exp_ts,
+        )
+
     effective_key = api_key or x_api_key
     with closing(get_connection()) as conn:
         row = _get_equation_for_variable_access(conn, equation_id, current_user, effective_key)
@@ -840,6 +993,8 @@ def _render_control_html(
     eq: EquationResponse,
     initial_api_key: str = "",
     allowed_vars: Optional[list[str]] = None,
+    share_token: str = "",
+    share_exp_ts: Optional[int] = None,
 ) -> HTMLResponse:
     safe_title = html.escape(eq.title)
     safe_expr = html.escape(eq.expression)
@@ -854,6 +1009,14 @@ def _render_control_html(
         if allowed_vars is not None
         else "Esta equação não tem variáveis além de x e y."
     )
+    is_shared = bool(share_token)
+    auth_box_html = (
+        '<div id="expiryBadge" class="status" style="margin-top:.75rem;color:#38bdf8;">Acesso temporário restrito</div>'
+        if is_shared
+        else f'<input id="apiKeyInput" class="keybox" type="password" placeholder="API Key (eqk_...)" value="{html.escape(initial_api_key)}" />'
+    )
+    share_exp_ms_js = str(share_exp_ts * 1000) if share_exp_ts is not None else "null"
+    server_now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     page = f"""<!DOCTYPE html>
 <html lang="pt">
 <head>
@@ -874,29 +1037,75 @@ def _render_control_html(
   <div class="card">
     <h2>{safe_title}</h2>
     <div class="expr">z = f(x, y) = {safe_expr}</div>
-    <input id="apiKeyInput" class="keybox" type="password" placeholder="API Key (eqk_...)" value="{html.escape(initial_api_key)}" />
+    {auth_box_html}
     <div id="controls"></div>
     <div id="status" class="status">Pronto</div>
   </div>
   <script>
     const eqId = {json.dumps(eq.id)};
     const vars = {vars_json};
+    const shareToken = {json.dumps(share_token)};
+    const shareExpMs = {share_exp_ms_js};
+    const serverNowMs = {server_now_ms};
+    const clockOffsetMs = serverNowMs - Date.now();
     const apiPrefix = window.location.pathname.startsWith('/api/') ? '/api' : '';
     const root = document.getElementById('controls');
     const statusEl = document.getElementById('status');
     const apiKeyInput = document.getElementById('apiKeyInput');
+    const expiryBadge = document.getElementById('expiryBadge');
+    let countdownTimer = null;
+    function formatRemaining(secs) {{
+      const h = Math.floor(secs / 3600);
+      const m = Math.floor((secs % 3600) / 60);
+      const s = secs % 60;
+      const pad = (n) => String(n).padStart(2, '0');
+      return h > 0 ? `${{pad(h)}}:${{pad(m)}}:${{pad(s)}}` : `${{pad(m)}}:${{pad(s)}}`;
+    }}
+    function markExpired() {{
+      if (expiryBadge) {{
+        expiryBadge.textContent = 'Link temporário expirado';
+        expiryBadge.style.color = '#f87171';
+      }}
+      root.querySelectorAll('input').forEach((el) => {{ el.disabled = true; }});
+      if (countdownTimer) {{
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }}
+    }}
+    function updateCountdown() {{
+      if (!expiryBadge || !shareExpMs) return;
+      const remaining = Math.max(0, Math.floor((shareExpMs - (Date.now() + clockOffsetMs)) / 1000));
+      if (remaining === 0) {{
+        markExpired();
+        return;
+      }}
+      expiryBadge.textContent = 'Acesso temporário restrito — Tempo restante: ' + formatRemaining(remaining);
+      expiryBadge.style.color = remaining <= 60 ? '#fbbf24' : '#38bdf8';
+    }}
+    if (expiryBadge && shareExpMs) {{
+      updateCountdown();
+      countdownTimer = setInterval(updateCountdown, 1000);
+    }}
     let timer = null;
     function pushUpdates() {{
       clearTimeout(timer);
       timer = setTimeout(async () => {{
         statusEl.textContent = 'A atualizar...';
         try {{
+          const payload = shareToken
+            ? {{ share_token: shareToken, variables: vars }}
+            : {{ api_key: apiKeyInput ? apiKeyInput.value.trim() : '', variables: vars }};
           const res = await fetch(apiPrefix + '/equations/' + encodeURIComponent(eqId) + '/variables', {{
             method: 'PATCH',
             headers: {{ 'Content-Type': 'application/json' }},
-            body: JSON.stringify({{ api_key: apiKeyInput.value.trim(), variables: vars }})
+            body: JSON.stringify(payload)
           }});
-          statusEl.textContent = res.ok ? 'Atualizado (' + new Date().toLocaleTimeString() + ')' : 'Erro: ' + res.status;
+          if (res.status === 401 && shareToken) {{
+            markExpired();
+            statusEl.textContent = 'Link temporário expirado';
+          }} else {{
+            statusEl.textContent = res.ok ? 'Atualizado (' + new Date().toLocaleTimeString() + ')' : 'Erro: ' + res.status;
+          }}
         }} catch (e) {{
           statusEl.textContent = 'Erro de ligação ao servidor';
         }}
@@ -919,7 +1128,16 @@ def _render_control_html(
         const num = document.createElement('input');
         num.type = 'number'; num.step = 'any'; num.value = val;
         range.oninput = () => {{ vars[k] = parseFloat(range.value); num.value = range.value; pushUpdates(); }};
-        num.oninput = () => {{ const n = parseFloat(num.value); if (!Number.isNaN(n)) {{ vars[k] = n; range.value = n; pushUpdates(); }} }};
+        num.oninput = () => {{
+          const n = parseFloat(num.value);
+          if (!Number.isNaN(n)) {{
+            vars[k] = n;
+            if (n < Number(range.min)) range.min = n - 5;
+            if (n > Number(range.max)) range.max = n + 5;
+            range.value = n;
+            pushUpdates();
+          }}
+        }};
         const lbl = document.createElement('strong');
         lbl.textContent = k;
         row.append(lbl, range, num);
@@ -986,8 +1204,33 @@ def update_equation_variables_by_name(
     equation_name: str,
     body: UpdateVariablesRequest,
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    x_share_token: Optional[str] = Header(default=None, alias="X-Share-Token"),
     current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ) -> EquationResponse:
+    effective_share = body.share_token or x_share_token
+    if (effective_share or "").strip():
+        with closing(get_connection()) as conn:
+            row = conn.execute(
+                """
+                SELECT e.* FROM equations e
+                JOIN users u ON e.user_id = u.id
+                WHERE LOWER(u.username) = LOWER(?) AND LOWER(e.title) = LOWER(?)
+                """,
+                (username.strip(), equation_name.strip()),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Equação '{equation_name}' não encontrada para o utilizador '{username}'.",
+            )
+        return _apply_variable_updates(
+            row["id"],
+            body.variables,
+            current_user,
+            None,
+            share_token=effective_share,
+        )
+
     effective_key = body.api_key or x_api_key
     with closing(get_connection()) as conn:
         row = _get_equation_by_username_and_name(conn, username, equation_name, current_user, effective_key)
@@ -1004,6 +1247,7 @@ def update_single_equation_variable_by_name(
     var_name: str,
     body: SingleVariableUpdateRequest,
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    x_share_token: Optional[str] = Header(default=None, alias="X-Share-Token"),
     current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ) -> EquationResponse:
     clean_name = var_name.strip().lower()
@@ -1016,7 +1260,31 @@ def update_single_equation_variable_by_name(
         raise HTTPException(
             status_code=400,
             detail=f"Valor inválido para a variável '{var_name}'.",
-         )
+        )
+    effective_share = body.share_token or x_share_token
+    if (effective_share or "").strip():
+        with closing(get_connection()) as conn:
+            row = conn.execute(
+                """
+                SELECT e.* FROM equations e
+                JOIN users u ON e.user_id = u.id
+                WHERE LOWER(u.username) = LOWER(?) AND LOWER(e.title) = LOWER(?)
+                """,
+                (username.strip(), equation_name.strip()),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Equação '{equation_name}' não encontrada para o utilizador '{username}'.",
+            )
+        return _apply_variable_updates(
+            row["id"],
+            {clean_name: body.value},
+            current_user,
+            None,
+            share_token=effective_share,
+        )
+
     effective_key = body.api_key or x_api_key
     with closing(get_connection()) as conn:
         row = _get_equation_by_username_and_name(conn, username, equation_name, current_user, effective_key)
@@ -1028,11 +1296,37 @@ def update_single_equation_variable_by_name(
 def equation_variables_control_page_by_name(
     username: str,
     equation_name: str,
+    token: Optional[str] = Query(default=None),
     api_key: Optional[str] = Query(default=None),
     vars: Optional[str] = Query(default=None),
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ) -> HTMLResponse:
+    cleaned_share = (token or "").strip()
+    if cleaned_share:
+        with closing(get_connection()) as conn:
+            row = conn.execute(
+                """
+                SELECT e.* FROM equations e
+                JOIN users u ON e.user_id = u.id
+                WHERE LOWER(u.username) = LOWER(?) AND LOWER(e.title) = LOWER(?)
+                """,
+                (username.strip(), equation_name.strip()),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Equação '{equation_name}' não encontrada para o utilizador '{username}'.",
+            )
+        allowed_vars, exp_ts = decode_share_token_info(cleaned_share, row["id"])
+        return _render_control_html(
+            row_to_equation(row),
+            initial_api_key="",
+            allowed_vars=allowed_vars,
+            share_token=cleaned_share,
+            share_exp_ts=exp_ts,
+        )
+
     effective_key = api_key or x_api_key
     with closing(get_connection()) as conn:
         row = _get_equation_by_username_and_name(conn, username, equation_name, current_user, effective_key)
