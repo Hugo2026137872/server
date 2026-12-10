@@ -1,0 +1,41 @@
+services:
+  ocr:
+    build:
+      context: "${MODEL_REPO_PATH:?Set MODEL_REPO_PATH in .env}"
+      dockerfile: ocr_service/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8001:8001"
+    environment:
+      OCR_BACKEND: "${OCR_BACKEND:-qwen}"
+      HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-1}"
+      HF_HOME: "/app/data/hf_cache"
+      QWEN_ADAPTER_PATH: "/app/qwen_lora/checkpoints/best_lora"
+      KERAS_MODEL_PATH: "/app/checkpoints/best.keras"
+      KERAS_VOCAB_PATH: "/app/checkpoints/vocabulary.json"
+    volumes:
+      - "${MODEL_REPO_PATH}/data/hf_cache:/app/data/hf_cache"
+      - "${MODEL_REPO_PATH}/qwen_lora/checkpoints:/app/qwen_lora/checkpoints:ro"
+      - "${MODEL_REPO_PATH}/checkpoints:/app/checkpoints:ro"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  api:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      EQUATIONS_DB_PATH: "/data/equations.db"
+      OCR_SERVICE_URL: "http://ocr:8001"
+      OCR_TIMEOUT_SECONDS: "${OCR_TIMEOUT_SECONDS:-60}"
+      JWT_SECRET: "${JWT_SECRET:-change-this-secret-in-production-projeto-grupo}"
+    volumes:
+      - ./data:/data
+    depends_on:
+      - ocr
