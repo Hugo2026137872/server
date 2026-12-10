@@ -14,9 +14,10 @@ import sqlite3
 from typing import Any, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
+import httpx
 import jwt
 from pydantic import BaseModel, Field
 
@@ -31,6 +32,9 @@ if not os.getenv("JWT_SECRET"):
     logger.warning("JWT_SECRET is not set; using fallback development secret.")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 72
+OCR_SERVICE_URL = os.getenv("OCR_SERVICE_URL", "http://ocr:8001").rstrip("/")
+OCR_TIMEOUT_SECONDS = float(os.getenv("OCR_TIMEOUT_SECONDS", "60"))
+OCR_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
 DEFAULT_EQUATION_ID = "eq_1"
 DEFAULT_EXPRESSION = "a * cos(b * sqrt(x^2 + y^2)) * exp(-0.35 * (x^2 + y^2)) + c"
@@ -483,9 +487,84 @@ def row_to_equation(row: sqlite3.Row) -> EquationResponse:
 router = APIRouter()
 
 
+class OcrRecognizeResponse(BaseModel):
+    latex: str
+    backend: str = ""
+    latency_ms: Optional[float] = None
+
+
 @router.get("/health")
 def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@router.get("/ocr/health")
+async def ocr_health_check() -> dict[str, Any]:
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(f"{OCR_SERVICE_URL}/health")
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Serviço de OCR devolveu estado {resp.status_code}.",
+            )
+        payload = resp.json()
+        payload["reachable"] = True
+        return payload
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Serviço de OCR indisponível: {exc}",
+        ) from exc
+
+
+@router.post("/ocr/recognize", response_model=OcrRecognizeResponse)
+async def recognize_equation(file: UploadFile = File(...)) -> OcrRecognizeResponse:
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Ficheiro de imagem vazio.")
+    if len(content) > OCR_MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Imagem demasiado grande (máx. 10 MB).")
+
+    filename = file.filename or "equation.jpg"
+    content_type = file.content_type or "image/jpeg"
+
+    try:
+        async with httpx.AsyncClient(timeout=OCR_TIMEOUT_SECONDS) as client:
+            resp = await client.post(
+                f"{OCR_SERVICE_URL}/predict",
+                files={"file": (filename, content, content_type)},
+            )
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Serviço de OCR indisponível.",
+        ) from exc
+    except httpx.TimeoutException as exc:
+        raise HTTPException(
+            status_code=504,
+            detail="Tempo limite excedido no serviço de OCR.",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Erro de comunicação com o serviço de OCR: {exc}",
+        ) from exc
+
+    if resp.status_code != 200:
+        detail = f"Erro no serviço de OCR ({resp.status_code})."
+        try:
+            err_json = resp.json()
+            if isinstance(err_json, dict) and err_json.get("detail"):
+                detail = str(err_json["detail"])
+        except Exception:
+            pass
+        raise HTTPException(status_code=resp.status_code, detail=detail)
+
+    data = resp.json()
+    return OcrRecognizeResponse(**data)
 
 
 # --- Auth Endpoints ---
