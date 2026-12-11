@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import time
 from typing import Any, Optional
 import uuid
 
@@ -27,6 +28,11 @@ DB_PATH = os.getenv(
     "EQUATIONS_DB_PATH",
     str(Path(__file__).resolve().parent.parent / "equations.db"),
 )
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+USE_POSTGRES = DATABASE_URL.startswith("postgresql://") or DATABASE_URL.startswith("postgres://")
+if USE_POSTGRES:
+    import psycopg
+    from psycopg.rows import dict_row
 JWT_SECRET = os.getenv("JWT_SECRET", "change-this-secret-in-production-projeto-grupo")
 if not os.getenv("JWT_SECRET"):
     logger.warning("JWT_SECRET is not set; using fallback development secret.")
@@ -66,16 +72,42 @@ app.add_middleware(
 # Database Setup & Helpers
 # ---------------------------------------------------------------------------
 
-def get_connection() -> sqlite3.Connection:
+class _PgConnWrapper:
+    """Thin wrapper around a psycopg connection supporting sqlite3-style '?' placeholders."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    @staticmethod
+    def _translate_sql(sql: str) -> str:
+        return sql.replace("?", "%s")
+
+    def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> Any:
+        return self._conn.execute(self._translate_sql(sql), params)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def get_connection() -> Any:
+    if USE_POSTGRES:
+        return _PgConnWrapper(psycopg.connect(DATABASE_URL, row_factory=dict_row))
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA journal_mode = WAL;")
     return conn
 
 
-def init_db() -> None:
+def _init_db_once() -> None:
     with closing(get_connection()) as conn:
-        conn.executescript(
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
                 id TEXT PRIMARY KEY,
@@ -86,41 +118,51 @@ def init_db() -> None:
                 api_key_hash TEXT NULL,
                 api_key_prefix TEXT NULL,
                 created_at TEXT NOT NULL
-            );
-
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS equations (
                 id TEXT PRIMARY KEY,
                 user_id TEXT NULL,
                 title TEXT NOT NULL,
                 expression TEXT NOT NULL,
-                a REAL NOT NULL DEFAULT 1.0,
-                b REAL NOT NULL DEFAULT 1.0,
-                c REAL NOT NULL DEFAULT 0.0,
+                a DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+                b DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+                c DOUBLE PRECISION NOT NULL DEFAULT 0.0,
                 params_json TEXT NOT NULL DEFAULT '{}',
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-            );
+            )
             """
         )
 
         # Safe migration for existing users & equations tables
-        user_cols = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(users)").fetchall()
-        }
-        if "api_key_hash" not in user_cols:
-            conn.execute("ALTER TABLE users ADD COLUMN api_key_hash TEXT NULL")
-        if "api_key_prefix" not in user_cols:
-            conn.execute("ALTER TABLE users ADD COLUMN api_key_prefix TEXT NULL")
-
-        cols = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(equations)").fetchall()
-        }
-        if "params_json" not in cols:
+        if USE_POSTGRES:
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS api_key_hash TEXT NULL")
+            conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS api_key_prefix TEXT NULL")
             conn.execute(
-                "ALTER TABLE equations ADD COLUMN params_json TEXT NOT NULL DEFAULT '{}'"
+                "ALTER TABLE equations ADD COLUMN IF NOT EXISTS params_json TEXT NOT NULL DEFAULT '{}'"
             )
+        else:
+            user_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "api_key_hash" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN api_key_hash TEXT NULL")
+            if "api_key_prefix" not in user_cols:
+                conn.execute("ALTER TABLE users ADD COLUMN api_key_prefix TEXT NULL")
+
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(equations)").fetchall()
+            }
+            if "params_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE equations ADD COLUMN params_json TEXT NOT NULL DEFAULT '{}'"
+                )
 
         # Seed default equation 'eq_1' so EquationApiService.getEquation("eq_1") works immediately
         existing = conn.execute(
@@ -148,6 +190,20 @@ def init_db() -> None:
                 ),
             )
         conn.commit()
+
+
+def init_db() -> None:
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, 6):
+        try:
+            _init_db_once()
+            return
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Database init attempt %d/5 failed: %s", attempt, exc)
+            time.sleep(1.0)
+    if last_exc is not None:
+        raise last_exc
 
 
 # ---------------------------------------------------------------------------
@@ -457,7 +513,7 @@ def _parse_params_json(raw: Optional[str]) -> dict[str, float]:
     return {}
 
 
-def row_to_equation(row: sqlite3.Row) -> EquationResponse:
+def row_to_equation(row: Any) -> EquationResponse:
     raw_params = _parse_params_json(row["params_json"] if "params_json" in row.keys() else None)
     effective_params = build_effective_params(
         expression=row["expression"],
@@ -495,7 +551,18 @@ class OcrRecognizeResponse(BaseModel):
 
 @router.get("/health")
 def health_check() -> dict[str, str]:
-    return {"status": "ok"}
+    try:
+        with closing(get_connection()) as conn:
+            conn.execute("SELECT 1").fetchone()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Base de dados indisponível: {exc}",
+        ) from exc
+    return {
+        "status": "ok",
+        "database": "postgresql" if USE_POSTGRES else "sqlite",
+    }
 
 
 @router.get("/ocr/health")
@@ -691,8 +758,8 @@ def list_equations(
 
 
 def _verify_owner_or_api_key(
-    conn: sqlite3.Connection,
-    row: sqlite3.Row,
+    conn: Any,
+    row: Any,
     current_user: Optional[dict[str, Any]],
     api_key: Optional[str],
 ) -> None:
@@ -865,11 +932,11 @@ def update_equation(
 # --- Dynamic Non-(x, y) Variables Control API ---
 
 def _get_equation_for_variable_access(
-    conn: sqlite3.Connection,
+    conn: Any,
     equation_id: str,
     current_user: Optional[dict[str, Any]],
     api_key: Optional[str],
-) -> sqlite3.Row:
+) -> Any:
     row = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Equação não encontrada.")
@@ -1230,12 +1297,12 @@ def _render_control_html(
 
 
 def _get_equation_by_username_and_name(
-    conn: sqlite3.Connection,
+    conn: Any,
     username: str,
     equation_name: str,
     current_user: Optional[dict[str, Any]],
     api_key: Optional[str],
-) -> sqlite3.Row:
+) -> Any:
     row = conn.execute(
         """
         SELECT e.* FROM equations e

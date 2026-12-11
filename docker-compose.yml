@@ -1,11 +1,35 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-projeto_grupo}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-projeto_grupo_secret}"
+      POSTGRES_DB: "${POSTGRES_DB:-equations}"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-projeto_grupo} -d ${POSTGRES_DB:-equations}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging: *default-logging
+
   ocr:
+    image: "${DOCKER_REPO:-hugo2026137872/projeto_grupo}:${OCR_IMAGE_TAG:-ocr}"
     build:
       context: "${MODEL_REPO_PATH:?Set MODEL_REPO_PATH in .env}"
       dockerfile: ocr_service/Dockerfile
     restart: unless-stopped
-    ports:
-      - "127.0.0.1:8001:8001"
     environment:
       OCR_BACKEND: "${OCR_BACKEND:-qwen}"
       HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-1}"
@@ -24,18 +48,81 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    logging: *default-logging
 
   api:
+    image: "${DOCKER_REPO:-hugo2026137872/projeto_grupo}:${API_IMAGE_TAG:-api}"
     build: .
     restart: unless-stopped
-    ports:
-      - "8000:8000"
     environment:
-      EQUATIONS_DB_PATH: "/data/equations.db"
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-projeto_grupo}:${POSTGRES_PASSWORD:-projeto_grupo_secret}@db:5432/${POSTGRES_DB:-equations}"
       OCR_SERVICE_URL: "http://ocr:8001"
       OCR_TIMEOUT_SECONDS: "${OCR_TIMEOUT_SECONDS:-60}"
       JWT_SECRET: "${JWT_SECRET:-change-this-secret-in-production-projeto-grupo}"
-    volumes:
-      - ./data:/data
+    networks:
+      - frontend
+      - backend
     depends_on:
-      - ocr
+      db:
+        condition: service_healthy
+      ocr:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *default-logging
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-8000}:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - frontend
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging: *default-logging
+
+  adminer:
+    image: adminer:4-standalone
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${ADMINER_PORT:-8080}:8080"
+    environment:
+      ADMINER_DEFAULT_SERVER: "db"
+      ADMINER_DESIGN: "dracula"
+    networks:
+      - backend
+    depends_on:
+      db:
+        condition: service_healthy
+    logging: *default-logging
+
+networks:
+  frontend:
+    driver: bridge
+  backend:
+    driver: bridge
+
+volumes:
+  pgdata:

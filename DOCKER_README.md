@@ -1,13 +1,16 @@
 # Projeto Grupo — Docker Compose Deployment Guide
 
-Two-service Docker setup for the **3D AR Equations API** and **Handwritten Math OCR** backend:
+Five-service Docker setup for the **3D AR Equations API**, **Handwritten Math OCR** backend, **PostgreSQL** database, **Nginx** reverse proxy, and **Adminer** database admin UI:
 
-- **`api`** (CPU, port `8000`) — FastAPI webserver (`main.py`) handling authentication, SQLite equation storage (`/data/equations.db`), and `POST /ocr/recognize`.
-- **`ocr`** (NVIDIA GPU, internal port `8001`) — Dedicated FastAPI model service (`ocr_service/main.py` in `model-hme100k`) serving either:
+- **`nginx`** (port `${HTTP_PORT:-8000}` -> `80`, `frontend` network) — Reverse proxy and single public entry point handling upload limits (`15M`), OCR timeouts (`120s`), security headers, and rate limiting.
+- **`api`** (CPU, internal port `8000`, `frontend` + `backend` networks) — Stateless FastAPI webserver (`main.py`, running as non-root `app` user) handling authentication, equation CRUD, and `POST /ocr/recognize`.
+- **`db`** (`postgres:16-alpine`, `backend` network) — PostgreSQL database storing users and equations in the persistent `pgdata` volume.
+- **`ocr`** (NVIDIA GPU, internal port `8001`, `backend` network) — Dedicated FastAPI model service (`ocr_service/main.py` in `model-hme100k`) serving either:
   - `OCR_BACKEND=qwen` *(default)*: `Qwen/Qwen2.5-VL-3B-Instruct` + LoRA adapter (`qwen_lora/checkpoints/best_lora`)
   - `OCR_BACKEND=keras`: `DenseNet121 + Transformer` (`checkpoints/best.keras` + `checkpoints/vocabulary.json`)
+- **`adminer`** (`adminer:4-standalone`, `127.0.0.1:${ADMINER_PORT:-8080}`, `backend` network) — Local web UI for inspecting and administering the PostgreSQL database (`http://localhost:8080`).
 
-Model weights are **mounted as volumes** at runtime instead of being baked into the Docker image.
+Model weights are **mounted as volumes** at runtime instead of being baked into the Docker image, and `db` / `ocr` are isolated on the private `backend` network.
 
 ---
 
@@ -32,6 +35,23 @@ Optional flags:
 - `-Backend qwen|keras`
 - `-OpenFirewall` (run PowerShell as Administrator to open TCP port `8000` for physical phones on LAN)
 - `-SkipStart`
+
+---
+
+## Pull Prebuilt Images from Docker Hub
+
+Prebuilt `api` and `ocr` images are referenced in `docker-compose.yml` via `DOCKER_REPO` (`hugo2026137872/projeto_grupo:api` and `:ocr`). On a machine that already has `MODEL_REPO_PATH` and `.env` configured, you can pull and start without rebuilding the 12 GB OCR image:
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+To rebuild and push updated `api` / `ocr` images to Docker Hub:
+```bash
+docker compose build api
+docker compose push api
+```
 
 ---
 
@@ -86,7 +106,7 @@ docker run --rm --gpus all nvidia/cuda:12.8.1-base-ubuntu22.04 nvidia-smi
 
 ### 4. Place Project Files & Model Weights
 Copy/clone both repositories onto the server:
-- `server/` (this folder: `main.py`, `Dockerfile`, `docker-compose.yml`, `requirements.txt`, `.env.example`)
+- `server/` (this folder: `main.py`, `Dockerfile`, `docker-compose.yml`, `nginx/default.conf`, `requirements.txt`, `.env.example`)
 - `model-hme100k/` (containing `ocr_service/`, `augmentations.py`, `model.py`, `predict.py`, `qwen_lora/eval_qwen.py`, plus your trained checkpoints):
   - For Qwen LoRA: `model-hme100k/qwen_lora/checkpoints/best_lora/` (and optionally `model-hme100k/data/hf_cache/`)
   - For Keras: `model-hme100k/checkpoints/best.keras` and `model-hme100k/checkpoints/vocabulary.json`
@@ -100,6 +120,7 @@ Set:
 - `MODEL_REPO_PATH=/opt/model-hme100k` *(path to `model-hme100k` on the host)*
 - `OCR_BACKEND=qwen` *(or `keras`)*
 - `HF_HUB_OFFLINE=0` *(if `data/hf_cache` does not already contain `Qwen/Qwen2.5-VL-3B-Instruct`; set to `1` once cached)*
+- `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`
 - `JWT_SECRET=<long-random-secret>`
 
 ### 6. Open Firewall Port (if using UFW)
@@ -138,12 +159,20 @@ docker compose up --build -d
 
 ## Verification & Common Operations
 
-### Check Health
+### Check Container Health
 ```bash
+docker compose ps
 curl http://localhost:8000/health
 curl http://localhost:8000/ocr/health
 ```
+`GET /health` returns `{"status": "ok", "database": "postgresql"}`.
 `GET /ocr/health` should return `"reachable": true`, `"model_loaded": true`, and `"device": "cuda"`.
+
+### Database Admin UI (Adminer)
+Open **`http://localhost:8080`** in your browser (bound to `127.0.0.1` only for security):
+- **System:** `PostgreSQL`
+- **Server:** `db`
+- **Username / Password / Database:** values from `.env` (`projeto_grupo` / `projeto_grupo_secret` / `equations` by default)
 
 ### Test OCR Endpoint
 ```bash
@@ -160,7 +189,7 @@ curl -X POST http://localhost:8000/ocr/recognize \
 
 ### View Logs / Stop Stack
 ```bash
-docker compose logs -f ocr api
+docker compose logs -f nginx api db ocr
 docker compose down
 ```
 
