@@ -17,7 +17,7 @@ flowchart LR
     Caddy -->|"reverse_proxy api:8000"| API["api (FastAPI, user app)"]
     subgraph backend["Rede backend (privada)"]
         API -->|"PostgreSQL :5432"| DB["db (postgres:16-alpine)"]
-        API -->|"HTTP :8001"| OCR["ocr (NVIDIA GPU)"]
+        API -->|"HTTP :8001"| OCR["ocr (NVIDIA RTX 5060 Ti)"]
         Adminer["adminer (127.0.0.1:8080)"] -->|"PostgreSQL :5432"| DB
     end
 ```
@@ -26,7 +26,7 @@ flowchart LR
 
 | Serviço | Imagem / Build | Rede(s) | Portas no Host | Função |
 | :--- | :--- | :--- | :--- | :--- |
-| **`caddy`** | `caddy:2-alpine` | `frontend` | `8000`, `80`, `443` (TCP/UDP) | Reverse proxy, limite de upload (`15MB`), headers de segurança e HTTPS automático (Let's Encrypt) |
+| **`caddy`** | `caddy:2-alpine` | `frontend` | `8000`, `80`, `443` (TCP/UDP) | Reverse proxy, limite de upload (`15MB`), headers de segurança (HSTS, `nosniff`, `SAMEORIGIN`, remoção de `Server`) e HTTPS automático (Let's Encrypt) |
 | **`duckdns`** | `lscr.io/linuxserver/duckdns:latest` | `frontend` | — | Atualiza periodicamente o IP público do subdomínio `<subdomínio>.duckdns.org` |
 | **`api`** | `hugo2026137872/projeto_grupo:api` (`Dockerfile`) | `frontend`, `backend` | — *(interno `:8000`)* | API FastAPI *stateless* (autenticação, CRUD de equações, controlo web e proxy OCR) |
 | **`db`** | `postgres:16-alpine` | `backend` | — *(interno `:5432`)* | Base de dados PostgreSQL com persistência no volume `pgdata` |
@@ -37,7 +37,7 @@ flowchart LR
 - **Isolamento de redes (`frontend` e `backend`):** `db` e `ocr` estão apenas na rede `backend` e não expõem portas no host; apenas o `caddy` recebe tráfego externo.
 - **API *stateless* e utilizador não-root:** O estado foi movido para o PostgreSQL (`db`), e o container `api` executa como utilizador de sistema `app` (sem privilégios de `root`).
 - **Healthchecks e ordem de arranque:** `db`, `ocr`, `api` e `caddy` têm *healthchecks* configurados; `api` e `adminer` aguardam `db` (`condition: service_healthy`), e `caddy` aguarda `api` (`condition: service_healthy`).
-- **OCR em instância única:** Num PC com uma única GPU (ex.: RTX 5060 Ti), mantém-se 1 container `ocr` para evitar duplicação de pesos na VRAM e contenção de GPU.
+- **OCR em instância única com fila de concorrência:** Num PC com uma única GPU (ex.: RTX 5060 Ti), mantém-se 1 container `ocr` para evitar duplicação de pesos na VRAM e contenção de GPU; o endpoint `POST /ocr/recognize` usa `asyncio.Semaphore(1)` na `api` para serializar inferências em GPU.
 - **Rotação de logs e Docker Hub:** Todos os serviços usam `json-file` com limite `10m` × `3` ficheiros, e as imagens `api` e `ocr` estão ligadas ao repositório `hugo2026137872/projeto_grupo`.
 
 ---
