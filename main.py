@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -41,6 +42,7 @@ JWT_EXPIRE_HOURS = 72
 OCR_SERVICE_URL = os.getenv("OCR_SERVICE_URL", "http://ocr:8001").rstrip("/")
 OCR_TIMEOUT_SECONDS = float(os.getenv("OCR_TIMEOUT_SECONDS", "60"))
 OCR_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+_ocr_semaphore = asyncio.Semaphore(1)
 
 DEFAULT_EQUATION_ID = "eq_1"
 DEFAULT_EXPRESSION = "a * cos(b * sqrt(x^2 + y^2)) * exp(-0.35 * (x^2 + y^2)) + c"
@@ -599,11 +601,12 @@ async def recognize_equation(file: UploadFile = File(...)) -> OcrRecognizeRespon
     content_type = file.content_type or "image/jpeg"
 
     try:
-        async with httpx.AsyncClient(timeout=OCR_TIMEOUT_SECONDS) as client:
-            resp = await client.post(
-                f"{OCR_SERVICE_URL}/predict",
-                files={"file": (filename, content, content_type)},
-            )
+        async with _ocr_semaphore:
+            async with httpx.AsyncClient(timeout=OCR_TIMEOUT_SECONDS) as client:
+                resp = await client.post(
+                    f"{OCR_SERVICE_URL}/predict",
+                    files={"file": (filename, content, content_type)},
+                )
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         raise HTTPException(
             status_code=503,

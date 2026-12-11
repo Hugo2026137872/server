@@ -1,8 +1,9 @@
 # Projeto Grupo — Docker Compose Deployment Guide
 
-Five-service Docker setup for the **3D AR Equations API**, **Handwritten Math OCR** backend, **PostgreSQL** database, **Nginx** reverse proxy, and **Adminer** database admin UI:
+Six-service Docker setup for the **3D AR Equations API**, **Handwritten Math OCR** backend, **PostgreSQL** database, **Caddy** reverse proxy (automatic HTTPS), **DuckDNS** dynamic DNS updater, and **Adminer** database admin UI:
 
-- **`nginx`** (port `${HTTP_PORT:-8000}` -> `80`, `frontend` network) — Reverse proxy and single public entry point handling upload limits (`15M`), OCR timeouts (`120s`), security headers, and rate limiting.
+- **`caddy`** (`caddy:2-alpine`, ports `${HTTP_PORT:-8000}`, `80`, `443`, `frontend` network) — Reverse proxy and single public entry point handling upload limits (`15MB`), OCR timeouts (`120s`), security headers, and automatic Let's Encrypt HTTPS.
+- **`duckdns`** (`lscr.io/linuxserver/duckdns:latest`, `frontend` network) — Periodically updates your `<subdomain>.duckdns.org` DNS record with your current public IP.
 - **`api`** (CPU, internal port `8000`, `frontend` + `backend` networks) — Stateless FastAPI webserver (`main.py`, running as non-root `app` user) handling authentication, equation CRUD, and `POST /ocr/recognize`.
 - **`db`** (`postgres:16-alpine`, `backend` network) — PostgreSQL database storing users and equations in the persistent `pgdata` volume.
 - **`ocr`** (NVIDIA GPU, internal port `8001`, `backend` network) — Dedicated FastAPI model service (`ocr_service/main.py` in `model-hme100k`) serving either:
@@ -106,7 +107,7 @@ docker run --rm --gpus all nvidia/cuda:12.8.1-base-ubuntu22.04 nvidia-smi
 
 ### 4. Place Project Files & Model Weights
 Copy/clone both repositories onto the server:
-- `server/` (this folder: `main.py`, `Dockerfile`, `docker-compose.yml`, `nginx/default.conf`, `requirements.txt`, `.env.example`)
+- `server/` (this folder: `main.py`, `Dockerfile`, `docker-compose.yml`, `caddy/Caddyfile`, `requirements.txt`, `.env.example`)
 - `model-hme100k/` (containing `ocr_service/`, `augmentations.py`, `model.py`, `predict.py`, `qwen_lora/eval_qwen.py`, plus your trained checkpoints):
   - For Qwen LoRA: `model-hme100k/qwen_lora/checkpoints/best_lora/` (and optionally `model-hme100k/data/hf_cache/`)
   - For Keras: `model-hme100k/checkpoints/best.keras` and `model-hme100k/checkpoints/vocabulary.json`
@@ -168,6 +169,23 @@ curl http://localhost:8000/ocr/health
 `GET /health` returns `{"status": "ok", "database": "postgresql"}`.
 `GET /ocr/health` should return `"reachable": true`, `"model_loaded": true`, and `"device": "cuda"`.
 
+### Public HTTPS Access (DuckDNS + Caddy)
+1. Create a free subdomain at `https://www.duckdns.org` and copy your account **Token**.
+2. Set these values in `.env`:
+   ```env
+   DUCKDNS_SUBDOMAIN=<your-subdomain>
+   DUCKDNS_TOKEN=<your-duckdns-token>
+   DUCKDNS_DOMAIN=<your-subdomain>.duckdns.org
+   TZ=Europe/Lisbon
+   ```
+3. Forward **TCP port `80`** and **TCP port `443`** on your router to this PC's local IP, and allow TCP `80` and `443` in your firewall (Windows Firewall or UFW).
+4. Start/update the stack and verify HTTPS:
+   ```bash
+   docker compose up -d --remove-orphans
+   curl https://<your-subdomain>.duckdns.org/health
+   ```
+Caddy will automatically obtain and renew a Let's Encrypt TLS certificate (persisted in the `caddy_data` volume).
+
 ### Database Admin UI (Adminer)
 Open **`http://localhost:8080`** in your browser (bound to `127.0.0.1` only for security):
 - **System:** `PostgreSQL`
@@ -189,7 +207,7 @@ curl -X POST http://localhost:8000/ocr/recognize \
 
 ### View Logs / Stop Stack
 ```bash
-docker compose logs -f nginx api db ocr
+docker compose logs -f caddy duckdns api db ocr
 docker compose down
 ```
 
