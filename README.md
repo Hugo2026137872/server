@@ -17,7 +17,11 @@ flowchart LR
     Caddy -->|"reverse_proxy api:8000"| API["api (FastAPI, user app)"]
     subgraph backend["Rede backend (privada)"]
         API -->|"PostgreSQL :5432"| DB["db (postgres:16-alpine)"]
-        API -->|"HTTP :8001"| OCR["ocr (NVIDIA RTX 5060 Ti)"]
+        API -->|"HTTP :8001"| ocr
+        subgraph ocr["ocr (NVIDIA RTX 5060 Ti)"]
+            Qwen["Qwen2.5-VL-3B-Instruct + LoRA (padrão)"]
+            Keras["DenseNet121 + Transformer (Keras)"]
+        end
         Adminer["adminer (127.0.0.1:8080)"] -->|"PostgreSQL :5432"| DB
     end
 ```
@@ -30,7 +34,7 @@ flowchart LR
 | **`duckdns`** | `lscr.io/linuxserver/duckdns:latest` | `frontend` | — | Atualiza periodicamente o IP público do subdomínio `<subdomínio>.duckdns.org` |
 | **`api`** | `hugo2026137872/projeto_grupo:api` (`Dockerfile`) | `frontend`, `backend` | — *(interno `:8000`)* | API FastAPI *stateless* (autenticação, CRUD de equações, controlo web e proxy OCR) |
 | **`db`** | `postgres:16-alpine` | `backend` | — *(interno `:5432`)* | Base de dados PostgreSQL com persistência no volume `pgdata` |
-| **`ocr`** | `hugo2026137872/projeto_grupo:ocr` (`model-hme100k`) | `backend` | — *(interno `:8001`)* | Serviço FastAPI de OCR matemático com aceleração NVIDIA GPU |
+| **`ocr`** | `hugo2026137872/projeto_grupo:ocr` (`model-hme100k`) | `backend` | — *(interno `:8001`)* | Serviço FastAPI de OCR matemático em GPU (`OCR_BACKEND=qwen` com `Qwen2.5-VL-3B-Instruct + LoRA` ou `keras` com `DenseNet121 + Transformer`) |
 | **`adminer`** | `adminer:4-standalone` | `backend` | `127.0.0.1:8080` | Interface web de administração da base de dados (apenas acesso local) |
 
 ### Decisões de Arquitetura
@@ -122,9 +126,9 @@ python -m venv .venv
 ### Saúde, OCR e Autenticação
 - `GET /health` — Verifica o estado da API e da base de dados (`{"status": "ok", "database": "postgresql"}`).
 - `GET /ocr/health` — Verifica a disponibilidade e carregamento do modelo no serviço `ocr`.
-- `POST /ocr/recognize` — Recebe uma imagem (`multipart/form-data`, `file`) e devolve o LaTeX reconhecido.
-- `POST /auth/register` — Cria uma conta e devolve `access_token`, `user` e `api_key`.
-- `POST /auth/login` — Autentica por `identifier` (`username` ou `email`) e `password`.
+- `POST /ocr/recognize` — Recebe uma imagem (`multipart/form-data`, `file`) e devolve o LaTeX reconhecido (requer autenticação `Bearer`; *rate limit* de 15 pedidos/min por utilizador).
+- `POST /auth/register` — Cria uma conta e devolve `access_token`, `user` e `api_key` (*rate limit* de 5 pedidos/min por IP).
+- `POST /auth/login` — Autentica por `identifier` (`username` ou `email`) e `password` (*rate limit* de 10 pedidos/min por IP).
 - `GET /auth/me` — Devolve os dados do utilizador autenticado (`Bearer`).
 - `POST /auth/api-key/rotate` — Gera uma nova `api_key` pessoal (`Bearer`).
 

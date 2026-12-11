@@ -1,4 +1,5 @@
 import asyncio
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -12,11 +13,12 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from typing import Any, Optional
 import uuid
 
-from fastapi import APIRouter, Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 import httpx
@@ -43,6 +45,31 @@ OCR_SERVICE_URL = os.getenv("OCR_SERVICE_URL", "http://ocr:8001").rstrip("/")
 OCR_TIMEOUT_SECONDS = float(os.getenv("OCR_TIMEOUT_SECONDS", "60"))
 OCR_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 _ocr_semaphore = asyncio.Semaphore(1)
+
+_rate_limit_lock = threading.Lock()
+_rate_limit_buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+
+
+def _get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _enforce_rate_limit(bucket: str, key: str, max_requests: int, window_seconds: int) -> None:
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _rate_limit_lock:
+        q = _rate_limit_buckets[(bucket, key)]
+        while q and q[0] <= cutoff:
+            q.popleft()
+        if len(q) >= max_requests:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Demasiados pedidos. Tente novamente em breve.",
+            )
+        q.append(now)
 
 DEFAULT_EQUATION_ID = "eq_1"
 DEFAULT_EXPRESSION = "a * cos(b * sqrt(x^2 + y^2)) * exp(-0.35 * (x^2 + y^2)) + c"
@@ -590,7 +617,12 @@ async def ocr_health_check() -> dict[str, Any]:
 
 
 @router.post("/ocr/recognize", response_model=OcrRecognizeResponse)
-async def recognize_equation(file: UploadFile = File(...)) -> OcrRecognizeResponse:
+async def recognize_equation(
+    request: Request,
+    file: UploadFile = File(...),
+    current_user: dict[str, Any] = Depends(require_user),
+) -> OcrRecognizeResponse:
+    _enforce_rate_limit("ocr", current_user["id"], max_requests=15, window_seconds=60)
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="Ficheiro de imagem vazio.")
@@ -640,7 +672,8 @@ async def recognize_equation(file: UploadFile = File(...)) -> OcrRecognizeRespon
 # --- Auth Endpoints ---
 
 @router.post("/auth/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
-def register(body: RegisterRequest) -> AuthResponse:
+def register(request: Request, body: RegisterRequest) -> AuthResponse:
+    _enforce_rate_limit("register", _get_client_ip(request), max_requests=5, window_seconds=60)
     username = body.username.strip()
     email = body.email.strip().lower()
     if "@" not in email:
@@ -680,7 +713,8 @@ def register(body: RegisterRequest) -> AuthResponse:
 
 
 @router.post("/auth/login", response_model=AuthResponse)
-def login(body: LoginRequest) -> AuthResponse:
+def login(request: Request, body: LoginRequest) -> AuthResponse:
+    _enforce_rate_limit("login", _get_client_ip(request), max_requests=10, window_seconds=60)
     login_id = (body.identifier or body.username or body.email or "").strip()
     if not login_id:
         raise HTTPException(
