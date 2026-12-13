@@ -1,0 +1,38 @@
+(api_proxy) {
+	request_body {
+		max_size 15MB
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+	}
+
+	@ocr path /ocr/* /api/ocr/*
+	handle @ocr {
+		reverse_proxy api:8000 {
+			transport http {
+				dial_timeout 10s
+				response_header_timeout 120s
+			}
+		}
+	}
+
+	handle {
+		reverse_proxy api:8000 {
+			transport http {
+				response_header_timeout 60s
+			}
+		}
+	}
+}
+
+:8000 {
+	import api_proxy
+}
+
+{$DUCKDNS_DOMAIN:localhost} {
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	import api_proxy
+}
