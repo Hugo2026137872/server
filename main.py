@@ -1,10 +1,12 @@
 import asyncio
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager, closing
+import csv
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import html
+import io
 import json
 import logging
 import math
@@ -20,7 +22,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 import httpx
 import jwt
 from pydantic import BaseModel, Field
@@ -47,6 +49,9 @@ OCR_TIMEOUT_SECONDS = float(os.getenv("OCR_TIMEOUT_SECONDS", "60"))
 OCR_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 OCR_MAX_CONCURRENCY = max(1, int(os.getenv("OCR_MAX_CONCURRENCY", "4")))
 OCR_FALLBACK_CONCURRENCY = max(1, int(os.getenv("OCR_FALLBACK_CONCURRENCY", "1")))
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin").strip()
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin")
 _ocr_semaphore = asyncio.Semaphore(OCR_MAX_CONCURRENCY)
 _ocr_fallback_semaphore = asyncio.Semaphore(OCR_FALLBACK_CONCURRENCY)
 
@@ -222,7 +227,146 @@ def _init_db_once() -> None:
                     now,
                 ),
             )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ocr_logs (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NULL,
+                requested_mode TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                fallback_used INTEGER NOT NULL DEFAULT 0,
+                fallback_reason TEXT NULL,
+                confidence DOUBLE PRECISION NULL,
+                min_token_prob DOUBLE PRECISION NULL,
+                latency_ms DOUBLE PRECISION NULL,
+                success INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        if USE_POSTGRES:
+            conn.execute("ALTER TABLE ocr_logs ADD COLUMN IF NOT EXISTS min_token_prob DOUBLE PRECISION NULL")
+        else:
+            ocr_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(ocr_logs)").fetchall()
+            }
+            if "min_token_prob" not in ocr_cols:
+                conn.execute("ALTER TABLE ocr_logs ADD COLUMN min_token_prob DOUBLE PRECISION NULL")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS system_config (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+
+        now_cfg = datetime.now(timezone.utc).isoformat()
+        default_cfg = {
+            "ocr_default_mode": "auto",
+            "keras_fallback_mean_prob": "0.82",
+            "keras_fallback_min_prob": "0.30",
+            "keras_max_hw_ratio": "0.0",
+            "ocr_rate_limit_per_min": "15",
+        }
+        for cfg_key, cfg_val in default_cfg.items():
+            conn.execute(
+                """
+                INSERT INTO system_config (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO NOTHING
+                """,
+                (cfg_key, cfg_val, now_cfg),
+            )
+
         conn.commit()
+
+
+_DEFAULT_SYSTEM_CONFIG: dict[str, Any] = {
+    "ocr_default_mode": "auto",
+    "keras_fallback_mean_prob": 0.82,
+    "keras_fallback_min_prob": 0.30,
+    "keras_max_hw_ratio": 0.0,
+    "ocr_rate_limit_per_min": 15,
+}
+
+
+def get_system_config() -> dict[str, Any]:
+    cfg = dict(_DEFAULT_SYSTEM_CONFIG)
+    try:
+        with closing(get_connection()) as conn:
+            rows = conn.execute("SELECT key, value FROM system_config").fetchall()
+        raw_map = {row["key"]: row["value"] for row in rows}
+        if raw_map.get("ocr_default_mode") in {"auto", "keras", "qwen"}:
+            cfg["ocr_default_mode"] = raw_map["ocr_default_mode"]
+        for fkey in ("keras_fallback_mean_prob", "keras_fallback_min_prob", "keras_max_hw_ratio"):
+            if fkey in raw_map:
+                cfg[fkey] = float(raw_map[fkey])
+        if "ocr_rate_limit_per_min" in raw_map:
+            cfg["ocr_rate_limit_per_min"] = max(1, int(float(raw_map["ocr_rate_limit_per_min"])))
+    except Exception as exc:
+        logger.warning("Failed to load system_config, using defaults: %s", exc)
+    return cfg
+
+
+def update_system_config(updates: dict[str, Any]) -> dict[str, Any]:
+    now = datetime.now(timezone.utc).isoformat()
+    with closing(get_connection()) as conn:
+        for key, value in updates.items():
+            if value is None or key not in _DEFAULT_SYSTEM_CONFIG:
+                continue
+            conn.execute(
+                """
+                INSERT INTO system_config (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, str(value), now),
+            )
+        conn.commit()
+    return get_system_config()
+
+
+def log_ocr_event(
+    user_id: Optional[str],
+    requested_mode: str,
+    backend: str,
+    fallback_used: bool,
+    fallback_reason: Optional[str],
+    confidence: Optional[float],
+    latency_ms: Optional[float],
+    success: bool = True,
+    min_token_prob: Optional[float] = None,
+) -> None:
+    try:
+        with closing(get_connection()) as conn:
+            conn.execute(
+                """
+                INSERT INTO ocr_logs (
+                    id, user_id, requested_mode, backend, fallback_used,
+                    fallback_reason, confidence, min_token_prob, latency_ms, success, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"ocr_{uuid.uuid4().hex[:12]}",
+                    user_id,
+                    requested_mode,
+                    backend,
+                    1 if fallback_used else 0,
+                    fallback_reason,
+                    confidence,
+                    min_token_prob,
+                    latency_ms,
+                    1 if success else 0,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            conn.commit()
+    except Exception as exc:
+        logger.warning("Failed to log OCR event: %s", exc)
 
 
 def init_db() -> None:
@@ -389,6 +533,44 @@ def require_user(user: Optional[dict[str, Any]] = Depends(get_optional_user)) ->
             detail="Autenticação obrigatória para esta operação.",
         )
     return user
+
+
+def create_admin_token(username: str) -> str:
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": username,
+        "role": "admin",
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(hours=12)).timestamp()),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def require_admin(
+    authorization: Optional[str] = Header(default=None),
+    x_admin_token: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    if ADMIN_TOKEN and x_admin_token and hmac.compare_digest(x_admin_token.strip(), ADMIN_TOKEN):
+        return {"id": "admin_token", "username": "admin"}
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Autenticação de administrador obrigatória.",
+        )
+    token = authorization.removeprefix("Bearer ").strip()
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.PyJWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token de administrador inválido ou expirado.",
+        ) from exc
+    if payload.get("role") != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acesso restrito ao administrador.",
+        )
+    return {"id": "admin", "username": str(payload.get("sub") or ADMIN_USERNAME)}
 
 
 # ---------------------------------------------------------------------------
@@ -581,8 +763,22 @@ class OcrRecognizeResponse(BaseModel):
     backend: str = ""
     latency_ms: Optional[float] = None
     confidence: Optional[float] = None
+    min_token_prob: Optional[float] = None
     fallback_used: bool = False
     fallback_reason: Optional[str] = None
+
+
+class AdminLoginRequest(BaseModel):
+    username: str = Field(..., min_length=1)
+    password: str = Field(..., min_length=1)
+
+
+class UpdateSystemConfigRequest(BaseModel):
+    ocr_default_mode: Optional[str] = Field(default=None, pattern="^(auto|keras|qwen)$")
+    keras_fallback_mean_prob: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    keras_fallback_min_prob: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    keras_max_hw_ratio: Optional[float] = Field(default=None, ge=0.0, le=5.0)
+    ocr_rate_limit_per_min: Optional[int] = Field(default=None, ge=1, le=300)
 
 
 @router.get("/health")
@@ -643,12 +839,14 @@ async def _call_ocr_service(
     filename: str,
     content: bytes,
     content_type: str,
+    params: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     try:
         async with sem:
             async with httpx.AsyncClient(timeout=OCR_TIMEOUT_SECONDS) as client:
                 resp = await client.post(
                     f"{url}/predict",
+                    params=params,
                     files={"file": (filename, content, content_type)},
                 )
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
@@ -684,10 +882,17 @@ async def _call_ocr_service(
 async def recognize_equation(
     request: Request,
     file: UploadFile = File(...),
-    mode: str = Query("auto", pattern="^(auto|keras|qwen)$"),
+    mode: Optional[str] = Query(None, pattern="^(auto|keras|qwen)$"),
     current_user: dict[str, Any] = Depends(require_user),
 ) -> OcrRecognizeResponse:
-    _enforce_rate_limit("ocr", current_user["id"], max_requests=15, window_seconds=60)
+    cfg = get_system_config()
+    effective_mode = mode or cfg["ocr_default_mode"]
+    _enforce_rate_limit(
+        "ocr",
+        current_user["id"],
+        max_requests=cfg["ocr_rate_limit_per_min"],
+        window_seconds=60,
+    )
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="Ficheiro de imagem vazio.")
@@ -696,59 +901,97 @@ async def recognize_equation(
 
     filename = file.filename or "equation.jpg"
     content_type = file.content_type or "image/jpeg"
+    threshold_params = {
+        "min_mean_prob": cfg["keras_fallback_mean_prob"],
+        "min_token_prob": cfg["keras_fallback_min_prob"],
+        "max_hw_ratio": cfg["keras_max_hw_ratio"],
+    }
 
-    if mode == "qwen" and OCR_FALLBACK_URL:
-        fb_data = await _call_ocr_service(
-            OCR_FALLBACK_URL, _ocr_fallback_semaphore, filename, content, content_type
-        )
-        return OcrRecognizeResponse(
-            latex=fb_data.get("latex", ""),
-            backend=fb_data.get("backend", "qwen"),
-            latency_ms=fb_data.get("latency_ms"),
-            fallback_used=True,
-            fallback_reason="forced_qwen",
-        )
-
-    data = await _call_ocr_service(
-        OCR_SERVICE_URL, _ocr_semaphore, filename, content, content_type
-    )
-
-    if mode == "auto" and data.get("needs_fallback") and OCR_FALLBACK_URL:
-        reason = data.get("fallback_reason")
-        try:
+    try:
+        if effective_mode == "qwen" and OCR_FALLBACK_URL:
             fb_data = await _call_ocr_service(
                 OCR_FALLBACK_URL, _ocr_fallback_semaphore, filename, content, content_type
             )
-            primary_ms = data.get("latency_ms") or 0.0
-            fb_ms = fb_data.get("latency_ms") or 0.0
-            return OcrRecognizeResponse(
+            res = OcrRecognizeResponse(
                 latex=fb_data.get("latex", ""),
                 backend=fb_data.get("backend", "qwen"),
-                latency_ms=round(primary_ms + fb_ms, 1),
-                confidence=data.get("confidence"),
+                latency_ms=fb_data.get("latency_ms"),
                 fallback_used=True,
-                fallback_reason=reason,
+                fallback_reason="forced_qwen",
             )
-        except HTTPException:
-            if str(data.get("latex", "")).strip():
-                return OcrRecognizeResponse(
-                    latex=data.get("latex", ""),
-                    backend=data.get("backend", ""),
-                    latency_ms=data.get("latency_ms"),
-                    confidence=data.get("confidence"),
-                    fallback_used=False,
-                    fallback_reason=f"fallback_failed:{reason}",
-                )
-            raise
+            log_ocr_event(
+                current_user["id"], effective_mode, res.backend, True,
+                res.fallback_reason, res.confidence, res.latency_ms, success=True,
+            )
+            return res
 
-    return OcrRecognizeResponse(
-        latex=data.get("latex", ""),
-        backend=data.get("backend", ""),
-        latency_ms=data.get("latency_ms"),
-        confidence=data.get("confidence"),
-        fallback_used=False,
-        fallback_reason=data.get("fallback_reason"),
-    )
+        data = await _call_ocr_service(
+            OCR_SERVICE_URL, _ocr_semaphore, filename, content, content_type, params=threshold_params
+        )
+
+        if effective_mode == "auto" and data.get("needs_fallback") and OCR_FALLBACK_URL:
+            reason = data.get("fallback_reason")
+            try:
+                fb_data = await _call_ocr_service(
+                    OCR_FALLBACK_URL, _ocr_fallback_semaphore, filename, content, content_type
+                )
+                primary_ms = data.get("latency_ms") or 0.0
+                fb_ms = fb_data.get("latency_ms") or 0.0
+                res = OcrRecognizeResponse(
+                    latex=fb_data.get("latex", ""),
+                    backend=fb_data.get("backend", "qwen"),
+                    latency_ms=round(primary_ms + fb_ms, 1),
+                    confidence=data.get("confidence"),
+                    min_token_prob=data.get("min_token_prob"),
+                    fallback_used=True,
+                    fallback_reason=reason,
+                )
+                log_ocr_event(
+                    current_user["id"], effective_mode, res.backend, True,
+                    res.fallback_reason, res.confidence, res.latency_ms, success=True,
+                    min_token_prob=res.min_token_prob,
+                )
+                return res
+            except HTTPException:
+                if str(data.get("latex", "")).strip():
+                    res = OcrRecognizeResponse(
+                        latex=data.get("latex", ""),
+                        backend=data.get("backend", ""),
+                        latency_ms=data.get("latency_ms"),
+                        confidence=data.get("confidence"),
+                        min_token_prob=data.get("min_token_prob"),
+                        fallback_used=False,
+                        fallback_reason=f"fallback_failed:{reason}",
+                    )
+                    log_ocr_event(
+                        current_user["id"], effective_mode, res.backend, False,
+                        res.fallback_reason, res.confidence, res.latency_ms, success=True,
+                        min_token_prob=res.min_token_prob,
+                    )
+                    return res
+                raise
+
+        res = OcrRecognizeResponse(
+            latex=data.get("latex", ""),
+            backend=data.get("backend", ""),
+            latency_ms=data.get("latency_ms"),
+            confidence=data.get("confidence"),
+            min_token_prob=data.get("min_token_prob"),
+            fallback_used=False,
+            fallback_reason=data.get("fallback_reason"),
+        )
+        log_ocr_event(
+            current_user["id"], effective_mode, res.backend, False,
+            res.fallback_reason, res.confidence, res.latency_ms, success=True,
+            min_token_prob=res.min_token_prob,
+        )
+        return res
+    except HTTPException as exc:
+        log_ocr_event(
+            current_user["id"], effective_mode, "error", False,
+            str(exc.detail), None, None, success=False,
+        )
+        raise
 
 
 # --- Auth Endpoints ---
@@ -1623,6 +1866,577 @@ def delete_equation(
 
         conn.execute("DELETE FROM equations WHERE id = ?", (equation_id,))
         conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Remote Configuration & Administration / Monitoring Dashboard (/config, /admin)
+# ---------------------------------------------------------------------------
+
+@router.get("/config")
+def get_public_runtime_config() -> dict[str, Any]:
+    cfg = get_system_config()
+    cfg["ocr_max_concurrency"] = OCR_MAX_CONCURRENCY
+    cfg["ocr_fallback_concurrency"] = OCR_FALLBACK_CONCURRENCY
+    return cfg
+
+
+@router.post("/admin/login")
+def admin_login(request: Request, body: AdminLoginRequest) -> dict[str, str]:
+    _enforce_rate_limit("admin_login", _get_client_ip(request), max_requests=10, window_seconds=60)
+    ok_user = hmac.compare_digest(body.username.strip(), ADMIN_USERNAME)
+    ok_pass = hmac.compare_digest(body.password, ADMIN_PASSWORD)
+    if not (ok_user and ok_pass):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Credenciais de administrador inválidas.",
+        )
+    return {
+        "access_token": create_admin_token(ADMIN_USERNAME),
+        "token_type": "bearer",
+        "username": ADMIN_USERNAME,
+    }
+
+
+@router.get("/admin/stats")
+async def get_admin_stats(
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    db_status = "ok"
+    try:
+        with closing(get_connection()) as conn:
+            conn.execute("SELECT 1").fetchone()
+            total_users = int(conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"])
+            total_equations = int(conn.execute("SELECT COUNT(*) AS c FROM equations").fetchone()["c"])
+            logs = conn.execute(
+                """
+                SELECT id, user_id, requested_mode, backend, fallback_used,
+                       fallback_reason, confidence, min_token_prob, latency_ms, success, created_at
+                FROM ocr_logs
+                ORDER BY created_at DESC
+                LIMIT 25
+                """
+            ).fetchall()
+            agg = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_req,
+                    SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) AS ok_req,
+                    SUM(CASE WHEN backend = 'keras' THEN 1 ELSE 0 END) AS keras_cnt,
+                    SUM(CASE WHEN backend = 'qwen' THEN 1 ELSE 0 END) AS qwen_cnt,
+                    SUM(CASE WHEN fallback_used = 1 THEN 1 ELSE 0 END) AS fb_cnt,
+                    AVG(latency_ms) AS avg_lat,
+                    AVG(CASE WHEN backend = 'keras' THEN latency_ms END) AS avg_keras_lat,
+                    AVG(CASE WHEN backend = 'qwen' THEN latency_ms END) AS avg_qwen_lat,
+                    AVG(confidence) AS avg_conf
+                FROM ocr_logs
+                """
+            ).fetchone()
+            reason_rows = conn.execute(
+                """
+                SELECT fallback_reason, COUNT(*) AS c
+                FROM ocr_logs
+                WHERE fallback_reason IS NOT NULL AND fallback_reason != ''
+                GROUP BY fallback_reason
+                ORDER BY c DESC
+                LIMIT 10
+                """
+            ).fetchall()
+            users_rows = conn.execute(
+                """
+                SELECT u.id, u.username, u.email, u.created_at, COUNT(e.id) AS eq_count
+                FROM users u
+                LEFT JOIN equations e ON e.user_id = u.id
+                GROUP BY u.id, u.username, u.email, u.created_at
+                ORDER BY u.created_at DESC
+                LIMIT 50
+                """
+            ).fetchall()
+            eq_rows = conn.execute(
+                """
+                SELECT e.id, e.title, e.expression, e.updated_at, u.username AS owner_username
+                FROM equations e
+                LEFT JOIN users u ON u.id = e.user_id
+                ORDER BY e.updated_at DESC
+                LIMIT 50
+                """
+            ).fetchall()
+    except Exception as exc:
+        db_status = f"error: {exc}"
+        total_users = 0
+        total_equations = 0
+        logs = []
+        agg = None
+        reason_rows = []
+        users_rows = []
+        eq_rows = []
+
+    async def _probe_health(url: str) -> dict[str, Any]:
+        if not url:
+            return {"reachable": False, "status": "disabled"}
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                r = await client.get(f"{url}/health")
+            if r.status_code == 200:
+                d = r.json()
+                d["reachable"] = True
+                return d
+            return {"reachable": False, "status": f"http_{r.status_code}"}
+        except Exception as exc:
+            return {"reachable": False, "status": "unreachable", "error": str(exc)}
+
+    ocr_health, fb_health = await asyncio.gather(
+        _probe_health(OCR_SERVICE_URL),
+        _probe_health(OCR_FALLBACK_URL),
+    )
+
+    total_req = int(agg["total_req"] or 0) if agg else 0
+    ok_req = int(agg["ok_req"] or 0) if agg else 0
+    fb_cnt = int(agg["fb_cnt"] or 0) if agg else 0
+
+    return {
+        "services": {
+            "api": {"status": "ok"},
+            "database": {"status": db_status, "engine": "postgresql" if USE_POSTGRES else "sqlite"},
+            "ocr": ocr_health,
+            "ocr_fallback": fb_health,
+        },
+        "summary": {
+            "total_users": total_users,
+            "total_equations": total_equations,
+            "total_ocr_requests": total_req,
+            "successful_ocr": ok_req,
+            "failed_ocr": max(0, total_req - ok_req),
+            "keras_count": int(agg["keras_cnt"] or 0) if agg else 0,
+            "qwen_count": int(agg["qwen_cnt"] or 0) if agg else 0,
+            "fallback_count": fb_cnt,
+            "fallback_rate_pct": round((fb_cnt / total_req * 100.0), 1) if total_req else 0.0,
+            "avg_latency_ms": round(float(agg["avg_lat"]), 1) if agg and agg["avg_lat"] is not None else None,
+            "avg_keras_latency_ms": round(float(agg["avg_keras_lat"]), 1) if agg and agg["avg_keras_lat"] is not None else None,
+            "avg_qwen_latency_ms": round(float(agg["avg_qwen_lat"]), 1) if agg and agg["avg_qwen_lat"] is not None else None,
+            "avg_confidence": round(float(agg["avg_conf"]), 4) if agg and agg["avg_conf"] is not None else None,
+        },
+        "fallback_reasons": {row["fallback_reason"]: int(row["c"]) for row in reason_rows},
+        "recent_logs": [dict(r) for r in logs],
+        "users": [dict(r) for r in users_rows],
+        "equations": [dict(r) for r in eq_rows],
+        "config": get_system_config(),
+    }
+
+
+@router.patch("/admin/config")
+def patch_admin_config(
+    body: UpdateSystemConfigRequest,
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> dict[str, Any]:
+    updates = body.model_dump(exclude_none=True)
+    return update_system_config(updates)
+
+
+@router.delete("/admin/logs")
+def clear_admin_logs(
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> dict[str, str]:
+    with closing(get_connection()) as conn:
+        conn.execute("DELETE FROM ocr_logs")
+        conn.commit()
+    return {"status": "cleared"}
+
+
+@router.get("/admin/logs/export")
+def export_admin_logs_csv(
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> Response:
+    with closing(get_connection()) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, user_id, requested_mode, backend, fallback_used,
+                   fallback_reason, confidence, min_token_prob, latency_ms, success, created_at
+            FROM ocr_logs
+            ORDER BY created_at DESC
+            """
+        ).fetchall()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "id", "user_id", "requested_mode", "backend", "fallback_used",
+        "fallback_reason", "confidence", "min_token_prob", "latency_ms", "success", "created_at",
+    ])
+    for r in rows:
+        writer.writerow([
+            r["id"], r["user_id"], r["requested_mode"], r["backend"], r["fallback_used"],
+            r["fallback_reason"], r["confidence"], r["min_token_prob"], r["latency_ms"], r["success"], r["created_at"],
+        ])
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="ocr_logs.csv"'},
+    )
+
+
+@router.delete("/admin/equations/{equation_id}", status_code=status.HTTP_204_NO_CONTENT)
+def admin_delete_equation(
+    equation_id: str,
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> None:
+    if equation_id == DEFAULT_EQUATION_ID:
+        raise HTTPException(status_code=400, detail="A equação padrão não pode ser eliminada.")
+    with closing(get_connection()) as conn:
+        row = conn.execute("SELECT id FROM equations WHERE id = ?", (equation_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Equação não encontrada.")
+        conn.execute("DELETE FROM equations WHERE id = ?", (equation_id,))
+        conn.commit()
+
+
+@router.get("/admin", response_class=HTMLResponse)
+def admin_dashboard_page() -> HTMLResponse:
+    html_content = """<!DOCTYPE html>
+<html lang="pt">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Administração &amp; Monitorização — Equações 3D RA</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding:20px; }
+  .wrap { max-width:1160px; margin:0 auto; }
+  header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:20px; }
+  h1 { margin:0; font-size:1.4rem; }
+  .muted { color:var(--muted); font-size:0.88rem; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; margin-bottom:16px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:12px; margin-bottom:16px; }
+  .kpi { font-size:1.6rem; font-weight:700; margin-top:6px; }
+  .badge { display:inline-block; padding:3px 9px; border-radius:999px; font-size:0.75rem; font-weight:600; }
+  .ok { background:rgba(34,197,94,.18); color:var(--ok); }
+  .warn { background:rgba(245,158,11,.18); color:var(--warn); }
+  .err { background:rgba(239,68,68,.18); color:var(--err); }
+  label { display:block; font-size:0.82rem; color:var(--muted); margin-bottom:4px; }
+  input, select { width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:#0b1220; color:var(--text); }
+  button { background:var(--accent); color:#082f49; border:none; border-radius:8px; padding:9px 14px; font-weight:700; cursor:pointer; }
+  button.sec { background:#334155; color:var(--text); }
+  button.danger { background:rgba(239,68,68,.2); color:var(--err); border:1px solid rgba(239,68,68,.35); padding:5px 10px; font-size:0.78rem; }
+  .bar-row { display:flex; align-items:center; gap:10px; margin:7px 0; font-size:0.84rem; }
+  .bar-track { flex:1; height:10px; background:#0b1220; border-radius:999px; overflow:hidden; }
+  .bar-fill { height:100%; background:var(--warn); border-radius:999px; }
+  .row { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; align-items:end; }
+  table { width:100%; border-collapse:collapse; font-size:0.84rem; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); }
+  th { color:var(--muted); font-weight:600; }
+  .hidden { display:none; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--ok); margin-right:6px; animation:pulse 1.8s infinite; }
+  .dot.paused { background:var(--muted); animation:none; }
+  @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:.35; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Painel de Administração &amp; Analytics</h1>
+      <div class="muted">Monitorização de serviços, telemetria OCR (Keras &rarr; Qwen) e configuração remota</div>
+    </div>
+    <div id="hdrActions" class="hidden" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <span class="muted"><span id="liveDot" class="dot"></span><span id="lastUpdate"></span></span>
+      <select id="refreshSel" onchange="restartTimer()" style="width:auto;padding:7px 10px;">
+        <option value="2000">Auto: 2s</option>
+        <option value="3000" selected>Auto: 3s</option>
+        <option value="5000">Auto: 5s</option>
+        <option value="10000">Auto: 10s</option>
+        <option value="0">Auto: Pausa</option>
+      </select>
+      <button class="sec" onclick="loadStats(true)">Atualizar</button>
+      <button class="sec" onclick="logout()">Sair</button>
+    </div>
+  </header>
+
+  <div id="loginBox" class="card" style="max-width:420px;margin:40px auto;">
+    <h2 style="margin-top:0;font-size:1.1rem;">Iniciar Sessão (Admin)</h2>
+    <div style="margin-bottom:10px;"><label>Utilizador Admin</label><input id="uId" placeholder="admin" /></div>
+    <div style="margin-bottom:14px;"><label>Password</label><input id="uPw" type="password" placeholder="••••••••" /></div>
+    <button style="width:100%;" onclick="login()">Entrar</button>
+    <div id="loginErr" class="muted" style="color:var(--err);margin-top:8px;"></div>
+  </div>
+
+  <div id="dash" class="hidden">
+    <div class="grid" id="healthGrid"></div>
+    <div class="grid" id="kpiGrid"></div>
+
+    <div class="card">
+      <h2 style="margin-top:0;font-size:1.05rem;">Configuração Remota do OCR</h2>
+      <div class="row">
+        <div>
+          <label>Modo Padrão</label>
+          <select id="cfgMode">
+            <option value="auto">auto (Keras + Fallback Qwen)</option>
+            <option value="keras">keras (apenas Keras)</option>
+            <option value="qwen">qwen (apenas Qwen)</option>
+          </select>
+        </div>
+        <div><label>Confiança Média Mín. (Keras)</label><input id="cfgMean" type="number" step="0.01" min="0" max="1" /></div>
+        <div><label>Confiança Token Mín. (Keras)</label><input id="cfgMin" type="number" step="0.01" min="0" max="1" /></div>
+        <div><label>Max Aspect Ratio H/W (0=off)</label><input id="cfgHw" type="number" step="0.05" min="0" max="5" /></div>
+        <div><label>Rate Limit OCR (/min)</label><input id="cfgRate" type="number" step="1" min="1" max="300" /></div>
+        <div><button onclick="saveConfig()">Guardar Config</button></div>
+      </div>
+      <div id="cfgMsg" class="muted" style="margin-top:8px;"></div>
+    </div>
+
+    <div class="card">
+      <h2 style="margin-top:0;font-size:1.05rem;">Análise de Motivos de Fallback</h2>
+      <div id="reasonBars" class="muted">Sem eventos de fallback registados.</div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+        <h2 style="margin:0;font-size:1.05rem;">Registos Recentes de OCR (últimos 25)</h2>
+        <div style="display:flex;gap:8px;">
+          <button class="sec" onclick="exportLogsCsv()">Exportar CSV</button>
+          <button class="danger" onclick="clearLogs()">Limpar Registos</button>
+        </div>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>Hora (UTC)</th><th>Modo</th><th>Backend</th><th>Fallback</th><th>Motivo</th><th>Confiança Keras (Méd / Mín)</th><th>Latência</th><th>Estado</th></tr></thead>
+          <tbody id="logsBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(420px,1fr));">
+      <div class="card">
+        <h2 style="margin-top:0;font-size:1.05rem;">Gestão Remota — Utilizadores</h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>Utilizador</th><th>Email</th><th>Equações</th><th>Criado (UTC)</th></tr></thead>
+            <tbody id="usersBody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <h2 style="margin-top:0;font-size:1.05rem;">Gestão Remota — Equações</h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>Título</th><th>Expressão</th><th>Dono</th><th>Ação</th></tr></thead>
+            <tbody id="eqsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const BASE = location.pathname.startsWith('/api') ? '/api' : '';
+let timer = null;
+let inFlight = false;
+let cfgDirty = false;
+const tok = () => sessionStorage.getItem('admin_jwt') || '';
+
+['cfgMode', 'cfgMean', 'cfgMin', 'cfgHw', 'cfgRate'].forEach(id => {
+  const el = document.getElementById(id);
+  if (el) {
+    el.addEventListener('input', () => { cfgDirty = true; });
+    el.addEventListener('change', () => { cfgDirty = true; });
+  }
+});
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function formatError(detail, fallback) {
+  if (!detail) return fallback;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail.map(e => (e && typeof e === 'object' ? (e.msg || JSON.stringify(e)) : String(e))).join('; ');
+  }
+  if (typeof detail === 'object') return detail.msg || detail.message || JSON.stringify(detail);
+  return String(detail);
+}
+
+async function login() {
+  document.getElementById('loginErr').textContent = '';
+  const username = document.getElementById('uId').value.trim();
+  const password = document.getElementById('uPw').value;
+  if (!username || !password) {
+    document.getElementById('loginErr').textContent = 'Preencha o utilizador e a password.';
+    return;
+  }
+  const r = await fetch(BASE + '/admin/login', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({username, password})
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { document.getElementById('loginErr').textContent = formatError(d.detail, 'Credenciais inválidas.'); return; }
+  sessionStorage.setItem('admin_jwt', d.access_token);
+  showDash();
+}
+
+function logout() {
+  sessionStorage.removeItem('admin_jwt');
+  if (timer) clearInterval(timer);
+  document.getElementById('dash').classList.add('hidden');
+  document.getElementById('hdrActions').classList.add('hidden');
+  document.getElementById('loginBox').classList.remove('hidden');
+}
+
+function svcBadge(ok, label) {
+  return `<span class="badge ${ok ? 'ok' : 'err'}">${label}</span>`;
+}
+
+async function loadStats(force = false) {
+  if (inFlight || (!force && document.hidden)) return;
+  inFlight = true;
+  try {
+    const r = await fetch(BASE + '/admin/stats', { headers: {'Authorization': 'Bearer ' + tok()} });
+    if (r.status === 401 || r.status === 403) { logout(); return; }
+    if (!r.ok) return;
+    const d = await r.json();
+    const s = d.services, sum = d.summary, cfg = d.config;
+
+    const ocrOk = !!(s.ocr && s.ocr.reachable && s.ocr.model_loaded);
+    const fbOk = !!(s.ocr_fallback && s.ocr_fallback.reachable && s.ocr_fallback.model_loaded);
+    document.getElementById('healthGrid').innerHTML = `
+      <div class="card"><div class="muted">API FastAPI</div><div class="kpi">${svcBadge(true, 'ONLINE')}</div></div>
+      <div class="card"><div class="muted">Base de Dados (${s.database.engine})</div><div class="kpi">${svcBadge(s.database.status==='ok', s.database.status.toUpperCase())}</div></div>
+      <div class="card"><div class="muted">OCR Primário (${s.ocr.backend || 'keras'})</div><div class="kpi">${svcBadge(ocrOk, ocrOk ? ('READY · ' + (s.ocr.device||'')) : 'OFFLINE')}</div></div>
+      <div class="card"><div class="muted">OCR Fallback (${s.ocr_fallback.backend || 'qwen'})</div><div class="kpi">${svcBadge(fbOk, fbOk ? ('READY · ' + (s.ocr_fallback.device||'')) : (s.ocr_fallback.status || 'OFFLINE'))}</div></div>
+    `;
+
+    const kLat = sum.avg_keras_latency_ms !== null && sum.avg_keras_latency_ms !== undefined ? sum.avg_keras_latency_ms + 'ms' : '—';
+    const qLat = sum.avg_qwen_latency_ms !== null && sum.avg_qwen_latency_ms !== undefined ? sum.avg_qwen_latency_ms + 'ms' : '—';
+    document.getElementById('kpiGrid').innerHTML = `
+      <div class="card"><div class="muted">Utilizadores / Equações</div><div class="kpi">${sum.total_users} / ${sum.total_equations}</div></div>
+      <div class="card"><div class="muted">Pedidos OCR (Keras / Qwen)</div><div class="kpi">${sum.total_ocr_requests} <span class="muted">(${sum.keras_count} / ${sum.qwen_count})</span></div></div>
+      <div class="card"><div class="muted">Taxa de Fallback</div><div class="kpi">${sum.fallback_rate_pct}% <span class="muted">(${sum.fallback_count})</span></div></div>
+      <div class="card"><div class="muted">Latência Média (Keras / Qwen)</div><div class="kpi">${kLat} <span class="muted">/ ${qLat}</span></div></div>
+      <div class="card"><div class="muted">Confiança Média Keras</div><div class="kpi">${sum.avg_confidence !== null ? (sum.avg_confidence*100).toFixed(1)+'%' : '—'}</div></div>
+    `;
+
+    const reasons = Object.entries(d.fallback_reasons || {});
+    const maxR = reasons.reduce((m, [, c]) => Math.max(m, c), 1);
+    document.getElementById('reasonBars').innerHTML = reasons.length ? reasons.map(([r, c]) => `
+      <div class="bar-row">
+        <span style="min-width:170px;">${esc(r)}</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${(c / maxR * 100).toFixed(1)}%"></div></div>
+        <b style="min-width:34px;text-align:right;">${c}</b>
+      </div>
+    `).join('') : '<span class="muted">Sem eventos de fallback registados.</span>';
+
+    if (!cfgDirty) {
+      document.getElementById('cfgMode').value = cfg.ocr_default_mode;
+      document.getElementById('cfgMean').value = cfg.keras_fallback_mean_prob;
+      document.getElementById('cfgMin').value = cfg.keras_fallback_min_prob;
+      document.getElementById('cfgHw').value = cfg.keras_max_hw_ratio;
+      document.getElementById('cfgRate').value = cfg.ocr_rate_limit_per_min;
+    }
+
+    document.getElementById('logsBody').innerHTML = (d.recent_logs || []).map(l => `
+      <tr>
+        <td>${(l.created_at||'').slice(11,19)}</td>
+        <td>${esc(l.requested_mode)}</td>
+        <td><b>${esc(l.backend)}</b></td>
+        <td>${l.fallback_used ? '<span class="badge warn">SIM</span>' : 'não'}</td>
+        <td class="muted">${esc(l.fallback_reason || '—')}</td>
+        <td>${l.confidence !== null && l.confidence !== undefined ? ((l.confidence*100).toFixed(1)+'%' + (l.min_token_prob !== null && l.min_token_prob !== undefined ? ' <span class="muted">(mín '+(l.min_token_prob*100).toFixed(1)+'%)</span>' : '')) : '—'}</td>
+        <td>${l.latency_ms !== null && l.latency_ms !== undefined ? l.latency_ms+' ms' : '—'}</td>
+        <td>${l.success ? '<span class="badge ok">OK</span>' : '<span class="badge err">ERRO</span>'}</td>
+      </tr>
+    `).join('') || '<tr><td colspan="8" class="muted">Sem registos OCR ainda.</td></tr>';
+
+    document.getElementById('usersBody').innerHTML = (d.users || []).map(u => `
+      <tr>
+        <td><b>${esc(u.username)}</b></td>
+        <td class="muted">${esc(u.email)}</td>
+        <td>${u.eq_count}</td>
+        <td class="muted">${(u.created_at||'').slice(0,10)}</td>
+      </tr>
+    `).join('') || '<tr><td colspan="4" class="muted">Sem utilizadores.</td></tr>';
+
+    document.getElementById('eqsBody').innerHTML = (d.equations || []).map(e => `
+      <tr>
+        <td><b>${esc(e.title)}</b></td>
+        <td class="muted" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(e.expression)}</td>
+        <td class="muted">${esc(e.owner_username || 'pública')}</td>
+        <td>${e.id === 'eq_1' ? '<span class="muted">padrão</span>' : `<button class="danger" onclick="deleteEq('${esc(e.id)}')">Eliminar</button>`}</td>
+      </tr>
+    `).join('') || '<tr><td colspan="4" class="muted">Sem equações.</td></tr>';
+
+    document.getElementById('lastUpdate').textContent = 'Atualizado às ' + new Date().toLocaleTimeString();
+  } finally {
+    inFlight = false;
+  }
+}
+
+async function clearLogs() {
+  if (!confirm('Limpar todos os registos de OCR?')) return;
+  const r = await fetch(BASE + '/admin/logs', { method: 'DELETE', headers: {'Authorization': 'Bearer ' + tok()} });
+  if (r.ok) loadStats(true);
+}
+
+async function exportLogsCsv() {
+  const r = await fetch(BASE + '/admin/logs/export', { headers: {'Authorization': 'Bearer ' + tok()} });
+  if (!r.ok) return;
+  const blob = await r.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'ocr_logs.csv'; a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function deleteEq(id) {
+  if (!confirm('Eliminar a equação ' + id + '?')) return;
+  const r = await fetch(BASE + '/admin/equations/' + encodeURIComponent(id), {
+    method: 'DELETE', headers: {'Authorization': 'Bearer ' + tok()}
+  });
+  if (r.ok) loadStats(true);
+}
+
+async function saveConfig() {
+  const payload = {
+    ocr_default_mode: document.getElementById('cfgMode').value,
+    keras_fallback_mean_prob: parseFloat(document.getElementById('cfgMean').value),
+    keras_fallback_min_prob: parseFloat(document.getElementById('cfgMin').value),
+    keras_max_hw_ratio: parseFloat(document.getElementById('cfgHw').value),
+    ocr_rate_limit_per_min: parseInt(document.getElementById('cfgRate').value, 10),
+  };
+  const r = await fetch(BASE + '/admin/config', {
+    method: 'PATCH',
+    headers: {'Content-Type':'application/json', 'Authorization':'Bearer ' + tok()},
+    body: JSON.stringify(payload)
+  });
+  const d = await r.json().catch(() => ({}));
+  document.getElementById('cfgMsg').textContent = r.ok ? 'Configuração guardada e aplicada em tempo real.' : formatError(d.detail, 'Erro ao guardar.');
+  if (r.ok) { cfgDirty = false; loadStats(true); }
+}
+
+function restartTimer() {
+  if (timer) clearInterval(timer);
+  timer = null;
+  const ms = parseInt((document.getElementById('refreshSel') || {}).value || '3000', 10);
+  const dot = document.getElementById('liveDot');
+  if (dot) dot.classList.toggle('paused', ms <= 0);
+  if (ms > 0) timer = setInterval(() => loadStats(false), ms);
+}
+
+function showDash() {
+  document.getElementById('loginBox').classList.add('hidden');
+  document.getElementById('dash').classList.remove('hidden');
+  document.getElementById('hdrActions').classList.remove('hidden');
+  loadStats(true);
+  restartTimer();
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && tok()) loadStats(true);
+});
+
+if (tok()) showDash();
+</script>
+</body>
+</html>"""
+    return HTMLResponse(content=html_content)
 
 
 app.include_router(router)

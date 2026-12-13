@@ -123,6 +123,7 @@ python -m venv .venv
 | `EQUATIONS_DB_PATH` | Caminho para o ficheiro SQLite (apenas sem `DATABASE_URL`) | `equations.db` |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Credenciais do container PostgreSQL | `projeto_grupo` / `projeto_grupo_secret` / `equations` |
 | `JWT_SECRET` | Segredo utilizado para assinar JWTs e *share tokens* | Chave de desenvolvimento (alterar em produção) |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | Credenciais dedicadas do painel `/admin` (isoladas dos utilizadores da app) | `admin` / `admin` |
 | `DUCKDNS_SUBDOMAIN` / `DUCKDNS_TOKEN` | Subdomínio e token do DuckDNS | *(vazio)* |
 | `DUCKDNS_DOMAIN` | Domínio completo para o Caddy emitir TLS | `localhost` |
 | `HTTP_PORT` / `ADMINER_PORT` | Portas expostas no host para HTTP local e Adminer | `8000` / `8080` |
@@ -133,8 +134,13 @@ python -m venv .venv
 
 ### Saúde, OCR e Autenticação
 - `GET /health` — Verifica o estado da API e da base de dados (`{"status": "ok", "database": "postgresql"}`).
+- `GET /config` — Devolve a configuração dinâmica atual do servidor (`ocr_default_mode`, limiares de *fallback* e *rate limit*).
+- `GET /admin` — Painel web de Administração, Monitorização e Analytics OCR (atualização automática, latência Keras vs. Qwen, motivos de *fallback* e gestão remota de utilizadores/equações).
+- `POST /admin/login` — Autenticação isolada de administrador (`ADMIN_USERNAME` / `ADMIN_PASSWORD`).
+- `GET /admin/stats` / `PATCH /admin/config` — API de administrador para consultar telemetria (`ocr_logs`) e alterar configuração remota em tempo real.
+- `GET /admin/logs/export` / `DELETE /admin/logs` / `DELETE /admin/equations/{id}` — Exportação CSV dos registos OCR, limpeza de registos e remoção remota de equações.
 - `GET /ocr/health` — Verifica a disponibilidade e carregamento dos modelos nos serviços `ocr` (primário) e `ocr-fallback` (campo `fallback`).
-- `POST /ocr/recognize` — Recebe uma imagem (`multipart/form-data`, `file`) e parâmetro opcional `?mode=auto|keras|qwen` (padrão `auto`), devolvendo `latex`, `backend`, `latency_ms`, `confidence`, `fallback_used` e `fallback_reason` (requer autenticação `Bearer`; *rate limit* de 15 pedidos/min por utilizador).
+- `POST /ocr/recognize` — Recebe uma imagem (`multipart/form-data`, `file`) e parâmetro opcional `?mode=auto|keras|qwen` (padrão `auto`), devolvendo `latex`, `backend`, `latency_ms`, `confidence`, `min_token_prob`, `fallback_used` e `fallback_reason` (requer autenticação `Bearer`; *rate limit* dinâmico configurável em `/admin`).
 - `POST /auth/register` — Cria uma conta e devolve `access_token`, `user` e `api_key` (*rate limit* de 5 pedidos/min por IP).
 - `POST /auth/login` — Autentica por `identifier` (`username` ou `email`) e `password` (*rate limit* de 10 pedidos/min por IP).
 - `GET /auth/me` — Devolve os dados do utilizador autenticado (`Bearer`).
