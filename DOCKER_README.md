@@ -1,17 +1,16 @@
 # Projeto Grupo — Docker Compose Deployment Guide
 
-Six-service Docker setup for the **3D AR Equations API**, **Handwritten Math OCR** backend, **PostgreSQL** database, **Caddy** reverse proxy (automatic HTTPS), **DuckDNS** dynamic DNS updater, and **Adminer** database admin UI:
+Seven-service Docker setup for the **3D AR Equations API**, **2-Tier Handwritten Math OCR** (parallel Keras fast-path + Qwen fallback), **PostgreSQL** database, **Caddy** reverse proxy (automatic HTTPS), **DuckDNS** dynamic DNS updater, and **Adminer** database admin UI:
 
 - **`caddy`** (`caddy:2-alpine`, ports `${HTTP_PORT:-8000}`, `80`, `443`, `frontend` network) — Reverse proxy and single public entry point handling upload limits (`15MB`), OCR timeouts (`120s`), security headers, and automatic Let's Encrypt HTTPS.
 - **`duckdns`** (`lscr.io/linuxserver/duckdns:latest`, `frontend` network) — Periodically updates your `<subdomain>.duckdns.org` DNS record with your current public IP.
-- **`api`** (CPU, internal port `8000`, `frontend` + `backend` networks) — Stateless FastAPI webserver (`main.py`, running as non-root `app` user) handling authentication, equation CRUD, and `POST /ocr/recognize`.
+- **`api`** (CPU, internal port `8000`, `frontend` + `backend` networks) — Stateless FastAPI webserver (`main.py`, running as non-root `app` user) handling authentication, equation CRUD, and `POST /ocr/recognize` routing (`?mode=auto|keras|qwen`).
 - **`db`** (`postgres:16-alpine`, `backend` network) — PostgreSQL database storing users and equations in the persistent `pgdata` volume.
-- **`ocr`** (NVIDIA GPU, internal port `8001`, `backend` network) — Dedicated FastAPI model service (`ocr_service/main.py` in `model-hme100k`) serving either:
-  - `OCR_BACKEND=qwen` *(default)*: `Qwen/Qwen2.5-VL-3B-Instruct` + LoRA adapter (`qwen_lora/checkpoints/best_lora`)
-  - `OCR_BACKEND=keras`: `DenseNet121 + Transformer` (`checkpoints/best.keras` + `checkpoints/vocabulary.json`)
+- **`ocr`** (NVIDIA GPU, internal port `8001`, `backend` network) — Primary fast-path OCR service (`ocr_service/main.py` in `model-hme100k`), defaulting to `OCR_BACKEND=keras` with `KERAS_WORKERS=4` parallel workers (`DenseNet121 + Transformer`, ~0.5 GB VRAM each).
+- **`ocr-fallback`** (NVIDIA GPU, internal port `8001`, `backend` network) — Fallback OCR service (`OCR_FALLBACK_BACKEND=qwen`, 1 worker `Qwen/Qwen2.5-VL-3B-Instruct` + LoRA) automatically invoked when Keras outputs `<UNK>`, unbalanced braces, empty LaTeX, or low confidence (`mean_prob < 0.82` or `min_prob < 0.30`).
 - **`adminer`** (`adminer:4-standalone`, `127.0.0.1:${ADMINER_PORT:-8080}`, `backend` network) — Local web UI for inspecting and administering the PostgreSQL database (`http://localhost:8080`).
 
-Model weights are **mounted as volumes** at runtime instead of being baked into the Docker image, and `db` / `ocr` are isolated on the private `backend` network.
+Model weights are **mounted as volumes** at runtime instead of being baked into the Docker image, and `db`, `ocr`, and `ocr-fallback` are isolated on the private `backend` network.
 
 ---
 
@@ -119,7 +118,8 @@ nano .env
 ```
 Set:
 - `MODEL_REPO_PATH=/opt/model-hme100k` *(path to `model-hme100k` on the host)*
-- `OCR_BACKEND=qwen` *(or `keras`)*
+- `OCR_BACKEND=keras`, `KERAS_WORKERS=4`, `OCR_MAX_CONCURRENCY=4` *(parallel Keras fast-path)*
+- `OCR_FALLBACK_BACKEND=qwen`, `OCR_FALLBACK_CONCURRENCY=1` *(Qwen2.5-VL-3B + LoRA fallback)*
 - `HF_HUB_OFFLINE=0` *(if `data/hf_cache` does not already contain `Qwen/Qwen2.5-VL-3B-Instruct`; set to `1` once cached)*
 - `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`
 - `JWT_SECRET=<long-random-secret>`
@@ -167,7 +167,7 @@ curl http://localhost:8000/health
 curl http://localhost:8000/ocr/health
 ```
 `GET /health` returns `{"status": "ok", "database": "postgresql"}`.
-`GET /ocr/health` should return `"reachable": true`, `"model_loaded": true`, and `"device": "cuda"`.
+`GET /ocr/health` returns `"reachable": true`, `"model_loaded": true`, `"device": "cuda"` for the primary `ocr` service, plus a `"fallback"` object with the status of `ocr-fallback`.
 
 ### Public HTTPS Access (DuckDNS + Caddy)
 1. Create a free subdomain at `https://www.duckdns.org` and copy your account **Token**.
@@ -194,20 +194,25 @@ Open **`http://localhost:8080`** in your browser (bound to `127.0.0.1` only for 
 
 ### Test OCR Endpoint
 ```bash
+# Auto mode (parallel Keras fast-path with automatic Qwen fallback)
 curl -X POST http://localhost:8000/ocr/recognize \
+  -F "file=@/path/to/equation_photo.jpg"
+
+# Force a specific backend (?mode=auto|keras|qwen)
+curl -X POST "http://localhost:8000/ocr/recognize?mode=qwen" \
   -F "file=@/path/to/equation_photo.jpg"
 ```
 
-### Switch Between Qwen LoRA and Keras
-1. Edit `OCR_BACKEND=keras` (or `qwen`) in `.env`.
-2. Recreate only the `ocr` container:
+### Tune Workers or Switch Backends
+1. Edit `OCR_BACKEND`, `KERAS_WORKERS`, `OCR_MAX_CONCURRENCY`, or `OCR_FALLBACK_BACKEND` in `.env`.
+2. Recreate the affected containers:
    ```bash
-   docker compose up -d ocr
+   docker compose up -d ocr ocr-fallback api
    ```
 
 ### View Logs / Stop Stack
 ```bash
-docker compose logs -f caddy duckdns api db ocr
+docker compose logs -f caddy duckdns api db ocr ocr-fallback
 docker compose down
 ```
 

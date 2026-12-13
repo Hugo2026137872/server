@@ -31,7 +31,11 @@ services:
       dockerfile: ocr_service/Dockerfile
     restart: unless-stopped
     environment:
-      OCR_BACKEND: "${OCR_BACKEND:-qwen}"
+      OCR_BACKEND: "${OCR_BACKEND:-keras}"
+      OCR_WORKERS: "${KERAS_WORKERS:-4}"
+      KERAS_MAX_HW_RATIO: "${KERAS_MAX_HW_RATIO:-0.0}"
+      KERAS_FALLBACK_MEAN_PROB: "${KERAS_FALLBACK_MEAN_PROB:-0.82}"
+      KERAS_FALLBACK_MIN_PROB: "${KERAS_FALLBACK_MIN_PROB:-0.30}"
       HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-1}"
       HF_HOME: "/app/data/hf_cache"
       QWEN_ADAPTER_PATH: "/app/qwen_lora/checkpoints/best_lora"
@@ -58,6 +62,38 @@ services:
       start_period: 120s
     logging: *default-logging
 
+  ocr-fallback:
+    image: "${DOCKER_REPO:-hugo2026137872/projeto_grupo}:${OCR_IMAGE_TAG:-ocr}"
+    build:
+      context: "${MODEL_REPO_PATH:?Set MODEL_REPO_PATH in .env}"
+      dockerfile: ocr_service/Dockerfile
+    restart: unless-stopped
+    environment:
+      OCR_BACKEND: "${OCR_FALLBACK_BACKEND:-qwen}"
+      OCR_WORKERS: "1"
+      HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-1}"
+      HF_HOME: "/app/data/hf_cache"
+      QWEN_ADAPTER_PATH: "/app/qwen_lora/checkpoints/best_lora"
+    volumes:
+      - "${MODEL_REPO_PATH}/data/hf_cache:/app/data/hf_cache"
+      - "${MODEL_REPO_PATH}/qwen_lora/checkpoints:/app/qwen_lora/checkpoints:ro"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    logging: *default-logging
+
   api:
     image: "${DOCKER_REPO:-hugo2026137872/projeto_grupo}:${API_IMAGE_TAG:-api}"
     build: .
@@ -65,6 +101,9 @@ services:
     environment:
       DATABASE_URL: "postgresql://${POSTGRES_USER:-projeto_grupo}:${POSTGRES_PASSWORD:-projeto_grupo_secret}@db:5432/${POSTGRES_DB:-equations}"
       OCR_SERVICE_URL: "http://ocr:8001"
+      OCR_FALLBACK_URL: "http://ocr-fallback:8001"
+      OCR_MAX_CONCURRENCY: "${OCR_MAX_CONCURRENCY:-4}"
+      OCR_FALLBACK_CONCURRENCY: "${OCR_FALLBACK_CONCURRENCY:-1}"
       OCR_TIMEOUT_SECONDS: "${OCR_TIMEOUT_SECONDS:-60}"
       JWT_SECRET: "${JWT_SECRET:-change-this-secret-in-production-projeto-grupo}"
     networks:
@@ -74,6 +113,8 @@ services:
       db:
         condition: service_healthy
       ocr:
+        condition: service_started
+      ocr-fallback:
         condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]

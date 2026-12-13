@@ -1,10 +1,10 @@
 # Projeto Grupo — Servidor API (Equações 3D em RA)
 
-API REST construída em **FastAPI** + **PostgreSQL** (com *fallback* para SQLite em desenvolvimento local), serviço dedicado de **OCR em GPU** (`Qwen2.5-VL-3B-Instruct` + LoRA ou `Keras`), **Caddy** (reverse proxy com HTTPS automático via Let's Encrypt), **DuckDNS** (DNS dinâmico) e **Adminer** (painel de administração da base de dados).
+API REST construída em **FastAPI** + **PostgreSQL** (com *fallback* para SQLite em desenvolvimento local), arquitetura de **OCR em GPU em 2 níveis** (`DenseNet121 + Transformer` com 4 workers paralelos em `Keras` + *fallback* automático para `Qwen2.5-VL-3B-Instruct` + LoRA), **Caddy** (reverse proxy com HTTPS automático via Let's Encrypt), **DuckDNS** (DNS dinâmico) e **Adminer** (painel de administração da base de dados).
 
 ---
 
-## Arquitetura Docker (6 Serviços)
+## Arquitetura Docker (7 Serviços)
 
 ```mermaid
 flowchart LR
@@ -17,11 +17,8 @@ flowchart LR
     Caddy -->|"reverse_proxy api:8000"| API["api (FastAPI, user app)"]
     subgraph backend["Rede backend (privada)"]
         API -->|"PostgreSQL :5432"| DB["db (postgres:16-alpine)"]
-        API -->|"HTTP :8001"| ocr
-        subgraph ocr["ocr (NVIDIA RTX 5060 Ti)"]
-            Qwen["Qwen2.5-VL-3B-Instruct + LoRA (padrão)"]
-            Keras["DenseNet121 + Transformer (Keras)"]
-        end
+        API -->|"HTTP :8001 (4 workers paralelos)"| OCR["ocr (Keras DenseNet121 + Transformer)"]
+        API -->|"HTTP :8001 (fallback baixa confiança / OOV)"| OCR_FB["ocr-fallback (Qwen2.5-VL-3B + LoRA)"]
         Adminer["adminer (127.0.0.1:8080)"] -->|"PostgreSQL :5432"| DB
     end
 ```
@@ -32,17 +29,23 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | **`caddy`** | `caddy:2-alpine` | `frontend` | `8000`, `80`, `443` (TCP/UDP) | Reverse proxy, limite de upload (`15MB`), headers de segurança (HSTS, `nosniff`, `SAMEORIGIN`, remoção de `Server`) e HTTPS automático (Let's Encrypt) |
 | **`duckdns`** | `lscr.io/linuxserver/duckdns:latest` | `frontend` | — | Atualiza periodicamente o IP público do subdomínio `<subdomínio>.duckdns.org` |
-| **`api`** | `hugo2026137872/projeto_grupo:api` (`Dockerfile`) | `frontend`, `backend` | — *(interno `:8000`)* | API FastAPI *stateless* (autenticação, CRUD de equações, controlo web e proxy OCR) |
+| **`api`** | `hugo2026137872/projeto_grupo:api` (`Dockerfile`) | `frontend`, `backend` | — *(interno `:8000`)* | API FastAPI *stateless* (autenticação, CRUD de equações, controlo web e router OCR) |
 | **`db`** | `postgres:16-alpine` | `backend` | — *(interno `:5432`)* | Base de dados PostgreSQL com persistência no volume `pgdata` |
-| **`ocr`** | `hugo2026137872/projeto_grupo:ocr` (`model-hme100k`) | `backend` | — *(interno `:8001`)* | Serviço FastAPI de OCR matemático em GPU (`OCR_BACKEND=qwen` com `Qwen2.5-VL-3B-Instruct + LoRA` ou `keras` com `DenseNet121 + Transformer`) |
+| **`ocr`** | `hugo2026137872/projeto_grupo:ocr` (`model-hme100k`) | `backend` | — *(interno `:8001`)* | Serviço FastAPI rápido e paralelo em GPU (`OCR_BACKEND=keras`, `KERAS_WORKERS=4` workers `DenseNet121 + Transformer`) |
+| **`ocr-fallback`** | `hugo2026137872/projeto_grupo:ocr` (`model-hme100k`) | `backend` | — *(interno `:8001`)* | Serviço FastAPI de *fallback* em GPU (`OCR_FALLBACK_BACKEND=qwen`, 1 worker `Qwen2.5-VL-3B-Instruct + LoRA` para notação universitária, símbolos fora do vocabulário ou baixa confiança) |
 | **`adminer`** | `adminer:4-standalone` | `backend` | `127.0.0.1:8080` | Interface web de administração da base de dados (apenas acesso local) |
 
 ### Decisões de Arquitetura
-- **Isolamento de redes (`frontend` e `backend`):** `db` e `ocr` estão apenas na rede `backend` e não expõem portas no host; apenas o `caddy` recebe tráfego externo.
+- **Isolamento de redes (`frontend` e `backend`):** `db`, `ocr` e `ocr-fallback` estão apenas na rede `backend` e não expõem portas no host; apenas o `caddy` recebe tráfego externo.
 - **API *stateless* e utilizador não-root:** O estado foi movido para o PostgreSQL (`db`), e o container `api` executa como utilizador de sistema `app` (sem privilégios de `root`).
-- **Healthchecks e ordem de arranque:** `db`, `ocr`, `api` e `caddy` têm *healthchecks* configurados; `api` e `adminer` aguardam `db` (`condition: service_healthy`), e `caddy` aguarda `api` (`condition: service_healthy`).
-- **OCR em instância única com fila de concorrência:** Num PC com uma única GPU (ex.: RTX 5060 Ti), mantém-se 1 container `ocr` para evitar duplicação de pesos na VRAM e contenção de GPU; o endpoint `POST /ocr/recognize` usa `asyncio.Semaphore(1)` na `api` para serializar inferências em GPU.
+- **Healthchecks e ordem de arranque:** `db`, `ocr`, `ocr-fallback`, `api` e `caddy` têm *healthchecks* configurados; `api` e `adminer` aguardam `db` (`condition: service_healthy`), e `caddy` aguarda `api` (`condition: service_healthy`).
+- **OCR em 2 níveis (Keras paralelo + Fallback Qwen):** O container `ocr` corre `KERAS_WORKERS=4` workers em paralelo (`OCR_MAX_CONCURRENCY=4`, ~0.5 GB VRAM cada) para respostas rápidas na maioria das equações. Se o Keras devolver `<UNK>`, chavetas `{}` desequilibradas, saída vazia ou confiança baixa (`mean_prob < 0.82` ou `min_prob < 0.30`), a `api` encaminha automaticamente a imagem para o `ocr-fallback` (`OCR_FALLBACK_CONCURRENCY=1`, ~6.5 GB VRAM).
 - **Rotação de logs e Docker Hub:** Todos os serviços usam `json-file` com limite `10m` × `3` ficheiros, e as imagens `api` e `ocr` estão ligadas ao repositório `hugo2026137872/projeto_grupo`.
+
+### Escolha Dinâmica de OCR (Keras → Qwen)
+- **Modos (`POST /ocr/recognize?mode=auto|keras|qwen`):** O padrão `auto` envia primeiro para o `ocr` (Keras) e só recorre ao `ocr-fallback` (Qwen) quando necessário; `keras` ou `qwen` forçam diretamente o respetivo modelo.
+- **Critérios automáticos de *fallback*:** No modo `auto`, o Qwen é ativado se o Keras devolver saída vazia (`empty_output`), token `<UNK>` (`unk_token`), chavetas `{}` desequilibradas (`unbalanced_braces`), confiança média `< 0.82` (`KERAS_FALLBACK_MEAN_PROB`) ou confiança mínima de um token `< 0.30` (`KERAS_FALLBACK_MIN_PROB`).
+- **Tolerância a falhas:** Se o `ocr-fallback` falhar ou exceder o *timeout* mas o Keras tiver produzido LaTeX não vazio, a API devolve esse resultado em vez de falhar.
 
 ---
 
@@ -108,7 +111,12 @@ python -m venv .venv
 | Variável | Descrição | Valor padrão |
 | :--- | :--- | :--- |
 | `MODEL_REPO_PATH` | Caminho para o repositório `model-hme100k` | *(obrigatório no Docker)* |
-| `OCR_BACKEND` | Backend de OCR (`qwen` ou `keras`) | `qwen` |
+| `OCR_BACKEND` | Backend primário de OCR (`keras` ou `qwen`) | `keras` |
+| `KERAS_WORKERS` | Número de workers paralelos no container `ocr` | `4` |
+| `OCR_MAX_CONCURRENCY` | Máximo de pedidos simultâneos da `api` para `ocr` | `4` |
+| `OCR_FALLBACK_BACKEND` | Backend de *fallback* no container `ocr-fallback` | `qwen` |
+| `OCR_FALLBACK_CONCURRENCY` | Máximo de pedidos simultâneos para `ocr-fallback` | `1` |
+| `KERAS_FALLBACK_MEAN_PROB` / `KERAS_FALLBACK_MIN_PROB` | Limiares de confiança mínima (média / por token) para aceitar Keras sem *fallback* | `0.82` / `0.30` |
 | `HF_HUB_OFFLINE` | `1` para usar cache local do Hugging Face, `0` para descarregar | `1` |
 | `OCR_TIMEOUT_SECONDS` | Timeout (segundos) da chamada `api` -> `ocr` | `60` |
 | `DATABASE_URL` | URL PostgreSQL (`postgresql://...`). Se omitido, usa SQLite | Definido no Compose |
@@ -125,8 +133,8 @@ python -m venv .venv
 
 ### Saúde, OCR e Autenticação
 - `GET /health` — Verifica o estado da API e da base de dados (`{"status": "ok", "database": "postgresql"}`).
-- `GET /ocr/health` — Verifica a disponibilidade e carregamento do modelo no serviço `ocr`.
-- `POST /ocr/recognize` — Recebe uma imagem (`multipart/form-data`, `file`) e devolve o LaTeX reconhecido (requer autenticação `Bearer`; *rate limit* de 15 pedidos/min por utilizador).
+- `GET /ocr/health` — Verifica a disponibilidade e carregamento dos modelos nos serviços `ocr` (primário) e `ocr-fallback` (campo `fallback`).
+- `POST /ocr/recognize` — Recebe uma imagem (`multipart/form-data`, `file`) e parâmetro opcional `?mode=auto|keras|qwen` (padrão `auto`), devolvendo `latex`, `backend`, `latency_ms`, `confidence`, `fallback_used` e `fallback_reason` (requer autenticação `Bearer`; *rate limit* de 15 pedidos/min por utilizador).
 - `POST /auth/register` — Cria uma conta e devolve `access_token`, `user` e `api_key` (*rate limit* de 5 pedidos/min por IP).
 - `POST /auth/login` — Autentica por `identifier` (`username` ou `email`) e `password` (*rate limit* de 10 pedidos/min por IP).
 - `GET /auth/me` — Devolve os dados do utilizador autenticado (`Bearer`).

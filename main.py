@@ -42,9 +42,13 @@ if not os.getenv("JWT_SECRET"):
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 72
 OCR_SERVICE_URL = os.getenv("OCR_SERVICE_URL", "http://ocr:8001").rstrip("/")
+OCR_FALLBACK_URL = os.getenv("OCR_FALLBACK_URL", "").strip().rstrip("/")
 OCR_TIMEOUT_SECONDS = float(os.getenv("OCR_TIMEOUT_SECONDS", "60"))
 OCR_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-_ocr_semaphore = asyncio.Semaphore(1)
+OCR_MAX_CONCURRENCY = max(1, int(os.getenv("OCR_MAX_CONCURRENCY", "4")))
+OCR_FALLBACK_CONCURRENCY = max(1, int(os.getenv("OCR_FALLBACK_CONCURRENCY", "1")))
+_ocr_semaphore = asyncio.Semaphore(OCR_MAX_CONCURRENCY)
+_ocr_fallback_semaphore = asyncio.Semaphore(OCR_FALLBACK_CONCURRENCY)
 
 _rate_limit_lock = threading.Lock()
 _rate_limit_buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
@@ -576,6 +580,9 @@ class OcrRecognizeResponse(BaseModel):
     latex: str
     backend: str = ""
     latency_ms: Optional[float] = None
+    confidence: Optional[float] = None
+    fallback_used: bool = False
+    fallback_reason: Optional[str] = None
 
 
 @router.get("/health")
@@ -606,7 +613,6 @@ async def ocr_health_check() -> dict[str, Any]:
             )
         payload = resp.json()
         payload["reachable"] = True
-        return payload
     except HTTPException:
         raise
     except httpx.HTTPError as exc:
@@ -615,28 +621,34 @@ async def ocr_health_check() -> dict[str, Any]:
             detail=f"Serviço de OCR indisponível: {exc}",
         ) from exc
 
+    if OCR_FALLBACK_URL:
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                fb_resp = await client.get(f"{OCR_FALLBACK_URL}/health")
+            if fb_resp.status_code == 200:
+                fb_payload = fb_resp.json()
+                fb_payload["reachable"] = True
+            else:
+                fb_payload = {"reachable": False, "status_code": fb_resp.status_code}
+        except httpx.HTTPError as exc:
+            fb_payload = {"reachable": False, "error": str(exc)}
+        payload["fallback"] = fb_payload
 
-@router.post("/ocr/recognize", response_model=OcrRecognizeResponse)
-async def recognize_equation(
-    request: Request,
-    file: UploadFile = File(...),
-    current_user: dict[str, Any] = Depends(require_user),
-) -> OcrRecognizeResponse:
-    _enforce_rate_limit("ocr", current_user["id"], max_requests=15, window_seconds=60)
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Ficheiro de imagem vazio.")
-    if len(content) > OCR_MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Imagem demasiado grande (máx. 10 MB).")
+    return payload
 
-    filename = file.filename or "equation.jpg"
-    content_type = file.content_type or "image/jpeg"
 
+async def _call_ocr_service(
+    url: str,
+    sem: asyncio.Semaphore,
+    filename: str,
+    content: bytes,
+    content_type: str,
+) -> dict[str, Any]:
     try:
-        async with _ocr_semaphore:
+        async with sem:
             async with httpx.AsyncClient(timeout=OCR_TIMEOUT_SECONDS) as client:
                 resp = await client.post(
-                    f"{OCR_SERVICE_URL}/predict",
+                    f"{url}/predict",
                     files={"file": (filename, content, content_type)},
                 )
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
@@ -665,8 +677,78 @@ async def recognize_equation(
             pass
         raise HTTPException(status_code=resp.status_code, detail=detail)
 
-    data = resp.json()
-    return OcrRecognizeResponse(**data)
+    return resp.json()
+
+
+@router.post("/ocr/recognize", response_model=OcrRecognizeResponse)
+async def recognize_equation(
+    request: Request,
+    file: UploadFile = File(...),
+    mode: str = Query("auto", pattern="^(auto|keras|qwen)$"),
+    current_user: dict[str, Any] = Depends(require_user),
+) -> OcrRecognizeResponse:
+    _enforce_rate_limit("ocr", current_user["id"], max_requests=15, window_seconds=60)
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Ficheiro de imagem vazio.")
+    if len(content) > OCR_MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Imagem demasiado grande (máx. 10 MB).")
+
+    filename = file.filename or "equation.jpg"
+    content_type = file.content_type or "image/jpeg"
+
+    if mode == "qwen" and OCR_FALLBACK_URL:
+        fb_data = await _call_ocr_service(
+            OCR_FALLBACK_URL, _ocr_fallback_semaphore, filename, content, content_type
+        )
+        return OcrRecognizeResponse(
+            latex=fb_data.get("latex", ""),
+            backend=fb_data.get("backend", "qwen"),
+            latency_ms=fb_data.get("latency_ms"),
+            fallback_used=True,
+            fallback_reason="forced_qwen",
+        )
+
+    data = await _call_ocr_service(
+        OCR_SERVICE_URL, _ocr_semaphore, filename, content, content_type
+    )
+
+    if mode == "auto" and data.get("needs_fallback") and OCR_FALLBACK_URL:
+        reason = data.get("fallback_reason")
+        try:
+            fb_data = await _call_ocr_service(
+                OCR_FALLBACK_URL, _ocr_fallback_semaphore, filename, content, content_type
+            )
+            primary_ms = data.get("latency_ms") or 0.0
+            fb_ms = fb_data.get("latency_ms") or 0.0
+            return OcrRecognizeResponse(
+                latex=fb_data.get("latex", ""),
+                backend=fb_data.get("backend", "qwen"),
+                latency_ms=round(primary_ms + fb_ms, 1),
+                confidence=data.get("confidence"),
+                fallback_used=True,
+                fallback_reason=reason,
+            )
+        except HTTPException:
+            if str(data.get("latex", "")).strip():
+                return OcrRecognizeResponse(
+                    latex=data.get("latex", ""),
+                    backend=data.get("backend", ""),
+                    latency_ms=data.get("latency_ms"),
+                    confidence=data.get("confidence"),
+                    fallback_used=False,
+                    fallback_reason=f"fallback_failed:{reason}",
+                )
+            raise
+
+    return OcrRecognizeResponse(
+        latex=data.get("latex", ""),
+        backend=data.get("backend", ""),
+        latency_ms=data.get("latency_ms"),
+        confidence=data.get("confidence"),
+        fallback_used=False,
+        fallback_reason=data.get("fallback_reason"),
+    )
 
 
 # --- Auth Endpoints ---
