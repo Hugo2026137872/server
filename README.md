@@ -43,9 +43,11 @@ flowchart LR
 - **Rotação de logs e Docker Hub:** Todos os serviços usam `json-file` com limite `10m` × `3` ficheiros, e as imagens `api` e `ocr` estão ligadas ao repositório `hugo2026137872/projeto_grupo`.
 
 ### Escolha Dinâmica de OCR (Keras → Qwen)
+- **Modelo 1 — Especialista (`Keras DenseNet121 + Transformer`):** ~102 MB (~0.5 GB VRAM/worker), **~350 ms**, **71.60% ExpRate** em 5.000 imagens HME100K, vocabulário fechado de 195 tokens (ideal para equações padrão).
+- **Modelo 2 — VLM (`Qwen2.5-VL-3B-Instruct + LoRA`):** ~6.5 GB VRAM (1 worker), **~1.6 s**, **69.64% ExpRate** em 5.000 imagens HME100K e **70.1% precisão de tokens** em fotos universitárias reais, com vocabulário aberto (matrizes, `\mathbb`, `\hbar`, etc.).
 - **Modos (`POST /ocr/recognize?mode=auto|keras|qwen`):** O padrão `auto` envia primeiro para o `ocr` (Keras) e só recorre ao `ocr-fallback` (Qwen) quando necessário; `keras` ou `qwen` forçam diretamente o respetivo modelo.
 - **Critérios automáticos de *fallback*:** No modo `auto`, o Qwen é ativado se o Keras devolver saída vazia (`empty_output`), token `<UNK>` (`unk_token`), chavetas `{}` desequilibradas (`unbalanced_braces`), confiança média `< 0.82` (`KERAS_FALLBACK_MEAN_PROB`) ou confiança mínima de um token `< 0.30` (`KERAS_FALLBACK_MIN_PROB`).
-- **Tolerância a falhas:** Se o `ocr-fallback` falhar ou exceder o *timeout* mas o Keras tiver produzido LaTeX não vazio, a API devolve esse resultado em vez de falhar.
+- **Tolerância a falhas e validação:** Se o `ocr-fallback` falhar mas o Keras tiver produzido LaTeX não vazio, devolve esse resultado. Em testes concorrentes (4 clientes, 0 erros): **93%** das equações HME100K (100 imagens) ficaram no Keras (`2.72 req/s`), enquanto **76%** das fotos universitárias (50 pedidos) ativaram automaticamente o Qwen.
 
 ---
 
