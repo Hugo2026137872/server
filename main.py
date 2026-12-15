@@ -928,21 +928,13 @@ async def _call_ocr_service(
     return resp.json()
 
 
-@router.post("/ocr/recognize", response_model=OcrRecognizeResponse)
-async def recognize_equation(
-    request: Request,
-    file: UploadFile = File(...),
-    mode: Optional[str] = Query(None, pattern="^(auto|keras|qwen)$"),
-    current_user: dict[str, Any] = Depends(require_user),
+async def _execute_ocr_routing(
+    user_id: str,
+    file: UploadFile,
+    mode: Optional[str],
+    cfg: dict[str, Any],
 ) -> OcrRecognizeResponse:
-    cfg = get_system_config()
     effective_mode = mode or cfg["ocr_default_mode"]
-    _enforce_rate_limit(
-        "ocr",
-        current_user["id"],
-        max_requests=cfg["ocr_rate_limit_per_min"],
-        window_seconds=60,
-    )
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="Ficheiro de imagem vazio.")
@@ -970,7 +962,7 @@ async def recognize_equation(
                 fallback_reason="forced_qwen",
             )
             log_ocr_event(
-                current_user["id"], effective_mode, res.backend, True,
+                user_id, effective_mode, res.backend, True,
                 res.fallback_reason, res.confidence, res.latency_ms, success=True,
             )
             return res
@@ -997,7 +989,7 @@ async def recognize_equation(
                     fallback_reason=reason,
                 )
                 log_ocr_event(
-                    current_user["id"], effective_mode, res.backend, True,
+                    user_id, effective_mode, res.backend, True,
                     res.fallback_reason, res.confidence, res.latency_ms, success=True,
                     min_token_prob=res.min_token_prob,
                 )
@@ -1014,7 +1006,7 @@ async def recognize_equation(
                         fallback_reason=f"fallback_failed:{reason}",
                     )
                     log_ocr_event(
-                        current_user["id"], effective_mode, res.backend, False,
+                        user_id, effective_mode, res.backend, False,
                         res.fallback_reason, res.confidence, res.latency_ms, success=True,
                         min_token_prob=res.min_token_prob,
                     )
@@ -1031,17 +1023,34 @@ async def recognize_equation(
             fallback_reason=data.get("fallback_reason"),
         )
         log_ocr_event(
-            current_user["id"], effective_mode, res.backend, False,
+            user_id, effective_mode, res.backend, False,
             res.fallback_reason, res.confidence, res.latency_ms, success=True,
             min_token_prob=res.min_token_prob,
         )
         return res
     except HTTPException as exc:
         log_ocr_event(
-            current_user["id"], effective_mode, "error", False,
+            user_id, effective_mode, "error", False,
             str(exc.detail), None, None, success=False,
         )
         raise
+
+
+@router.post("/ocr/recognize", response_model=OcrRecognizeResponse)
+async def recognize_equation(
+    request: Request,
+    file: UploadFile = File(...),
+    mode: Optional[str] = Query(None, pattern="^(auto|keras|qwen)$"),
+    current_user: dict[str, Any] = Depends(require_user),
+) -> OcrRecognizeResponse:
+    cfg = get_system_config()
+    _enforce_rate_limit(
+        "ocr",
+        current_user["id"],
+        max_requests=cfg["ocr_rate_limit_per_min"],
+        window_seconds=60,
+    )
+    return await _execute_ocr_routing(current_user["id"], file, mode, cfg)
 
 
 # --- Auth Endpoints ---
@@ -1974,6 +1983,7 @@ def admin_login(request: Request, body: AdminLoginRequest) -> dict[str, str]:
 
 @router.get("/admin/stats")
 async def get_admin_stats(
+    limit: int = Query(25, ge=1, le=200),
     _admin: dict[str, Any] = Depends(require_admin),
 ) -> dict[str, Any]:
     db_status = "ok"
@@ -1988,8 +1998,9 @@ async def get_admin_stats(
                        fallback_reason, confidence, min_token_prob, latency_ms, success, created_at
                 FROM ocr_logs
                 ORDER BY created_at DESC
-                LIMIT 25
-                """
+                LIMIT ?
+                """,
+                (limit,),
             ).fetchall()
             agg = conn.execute(
                 """
@@ -2035,6 +2046,16 @@ async def get_admin_stats(
                 LIMIT 50
                 """
             ).fetchall()
+            lat_rows = conn.execute(
+                """
+                SELECT backend, latency_ms, confidence, min_token_prob,
+                       fallback_used, fallback_reason, requested_mode, success, created_at
+                FROM ocr_logs
+                WHERE latency_ms IS NOT NULL
+                ORDER BY created_at DESC
+                LIMIT 1000
+                """
+            ).fetchall()
     except Exception as exc:
         db_status = f"error: {exc}"
         total_users = 0
@@ -2044,6 +2065,7 @@ async def get_admin_stats(
         reason_rows = []
         users_rows = []
         eq_rows = []
+        lat_rows = []
 
     async def _probe_health(url: str) -> dict[str, Any]:
         if not url:
@@ -2092,6 +2114,7 @@ async def get_admin_stats(
         },
         "fallback_reasons": {row["fallback_reason"]: int(row["c"]) for row in reason_rows},
         "recent_logs": [dict(r) for r in logs],
+        "latency_series": [dict(r) for r in lat_rows],
         "users": [dict(r) for r in users_rows],
         "equations": [dict(r) for r in eq_rows],
         "config": get_system_config(),
@@ -2178,6 +2201,30 @@ def admin_delete_equation(
         conn.commit()
 
 
+@router.delete("/admin/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+def admin_delete_user(
+    user_id: str,
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> None:
+    with closing(get_connection()) as conn:
+        row = conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Utilizador não encontrado.")
+        conn.execute("DELETE FROM equations WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+        conn.commit()
+
+
+@router.post("/admin/ocr/test", response_model=OcrRecognizeResponse)
+async def admin_test_ocr(
+    file: UploadFile = File(...),
+    mode: Optional[str] = Query(None, pattern="^(auto|keras|qwen)$"),
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> OcrRecognizeResponse:
+    cfg = get_system_config()
+    return await _execute_ocr_routing("admin", file, mode, cfg)
+
+
 @router.get("/admin", response_class=HTMLResponse)
 def admin_dashboard_page() -> HTMLResponse:
     html_content = """<!DOCTYPE html>
@@ -2204,11 +2251,16 @@ def admin_dashboard_page() -> HTMLResponse:
   label { display:block; font-size:0.82rem; color:var(--muted); margin-bottom:4px; }
   input, select { width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:#0b1220; color:var(--text); }
   button { background:var(--accent); color:#082f49; border:none; border-radius:8px; padding:9px 14px; font-weight:700; cursor:pointer; }
+  button:disabled { opacity:.55; cursor:not-allowed; }
   button.sec { background:#334155; color:var(--text); }
   button.danger { background:rgba(239,68,68,.2); color:var(--err); border:1px solid rgba(239,68,68,.35); padding:5px 10px; font-size:0.78rem; }
+  .banner { background:rgba(239,68,68,.15); border:1px solid rgba(239,68,68,.4); color:#fecaca; padding:10px 14px; border-radius:10px; margin-bottom:14px; font-size:0.88rem; }
   .bar-row { display:flex; align-items:center; gap:10px; margin:7px 0; font-size:0.84rem; }
   .bar-track { flex:1; height:10px; background:#0b1220; border-radius:999px; overflow:hidden; }
   .bar-fill { height:100%; background:var(--warn); border-radius:999px; }
+  .mono { font-family:ui-monospace,monospace; background:#0b1220; padding:8px 10px; border-radius:8px; border:1px solid var(--border); overflow-x:auto; }
+  .chart-wrap { position:relative; }
+  .chart-tip { position:absolute; top:4px; pointer-events:none; background:#0b1220; border:1px solid var(--accent); border-radius:8px; padding:8px 10px; font-size:0.78rem; line-height:1.45; box-shadow:0 8px 20px rgba(0,0,0,.45); z-index:20; white-space:nowrap; }
   .row { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; align-items:end; }
   table { width:100%; border-collapse:collapse; font-size:0.84rem; }
   th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); }
@@ -2240,15 +2292,16 @@ def admin_dashboard_page() -> HTMLResponse:
     </div>
   </header>
 
-  <div id="loginBox" class="card" style="max-width:420px;margin:40px auto;">
+  <form id="loginBox" class="card" style="max-width:420px;margin:40px auto;" onsubmit="event.preventDefault(); login();">
     <h2 style="margin-top:0;font-size:1.1rem;">Iniciar Sessão (Admin)</h2>
     <div style="margin-bottom:10px;"><label>Utilizador Admin</label><input id="uId" placeholder="admin" /></div>
     <div style="margin-bottom:14px;"><label>Password</label><input id="uPw" type="password" placeholder="••••••••" /></div>
-    <button style="width:100%;" onclick="login()">Entrar</button>
+    <button id="loginBtn" type="submit" style="width:100%;">Entrar</button>
     <div id="loginErr" class="muted" style="color:var(--err);margin-top:8px;"></div>
-  </div>
+  </form>
 
   <div id="dash" class="hidden">
+    <div id="connBanner" class="banner hidden"></div>
     <div class="grid" id="healthGrid"></div>
     <div class="grid" id="kpiGrid"></div>
 
@@ -2267,22 +2320,60 @@ def admin_dashboard_page() -> HTMLResponse:
         <div><label>Confiança Token Mín. (Keras)</label><input id="cfgMin" type="number" step="0.01" min="0" max="1" /></div>
         <div><label>Max Aspect Ratio H/W (0=off)</label><input id="cfgHw" type="number" step="0.05" min="0" max="5" /></div>
         <div><label>Rate Limit OCR (/min)</label><input id="cfgRate" type="number" step="1" min="1" max="300" /></div>
-        <div><button onclick="saveConfig()">Guardar Config</button></div>
+        <div style="display:flex;gap:8px;">
+          <button id="saveCfgBtn" onclick="saveConfig()">Guardar Config</button>
+          <button type="button" class="sec" onclick="resetDefaults()">Repor Padrões</button>
+        </div>
       </div>
       <div id="cfgMsg" class="muted" style="margin-top:8px;"></div>
     </div>
 
+    <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(380px,1fr));">
+      <div class="card">
+        <h2 style="margin-top:0;font-size:1.05rem;">Latência Recente — Últimos 1000 (Keras vs. Qwen)</h2>
+        <div id="latencyChart" class="muted">Sem registos para gráfico.</div>
+      </div>
+      <div class="card">
+        <h2 style="margin-top:0;font-size:1.05rem;">Análise de Motivos de Fallback</h2>
+        <div id="reasonBars" class="muted">Sem eventos de fallback registados.</div>
+      </div>
+    </div>
+
     <div class="card">
-      <h2 style="margin-top:0;font-size:1.05rem;">Análise de Motivos de Fallback</h2>
-      <div id="reasonBars" class="muted">Sem eventos de fallback registados.</div>
+      <h2 style="margin-top:0;font-size:1.05rem;">Testar OCR em Direto</h2>
+      <div class="row">
+        <div><label>Imagem da Equação</label><input id="ocrTestFile" type="file" accept="image/*" /></div>
+        <div>
+          <label>Modo de Teste</label>
+          <select id="ocrTestMode">
+            <option value="auto">auto (Router 2 Níveis)</option>
+            <option value="keras">keras (apenas Keras)</option>
+            <option value="qwen">qwen (apenas Qwen)</option>
+          </select>
+        </div>
+        <div><button id="ocrTestBtn" onclick="runOcrTest()">Testar OCR</button></div>
+      </div>
+      <div id="ocrTestOut" class="muted" style="margin-top:10px;"></div>
     </div>
 
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
-        <h2 style="margin:0;font-size:1.05rem;">Registos Recentes de OCR (últimos 25)</h2>
-        <div style="display:flex;gap:8px;">
+        <h2 style="margin:0;font-size:1.05rem;">Registos Recentes de OCR</h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <select id="fBackend" onchange="renderLogs()" style="width:auto;padding:6px 8px;">
+            <option value="">Backend: Todos</option><option value="keras">keras</option><option value="qwen">qwen</option>
+          </select>
+          <select id="fFallback" onchange="renderLogs()" style="width:auto;padding:6px 8px;">
+            <option value="">Fallback: Todos</option><option value="1">SIM</option><option value="0">não</option>
+          </select>
+          <select id="fStatus" onchange="renderLogs()" style="width:auto;padding:6px 8px;">
+            <option value="">Estado: Todos</option><option value="1">OK</option><option value="0">ERRO</option>
+          </select>
+          <select id="fLimit" onchange="loadStats(true)" style="width:auto;padding:6px 8px;">
+            <option value="25" selected>25</option><option value="50">50</option><option value="100">100</option>
+          </select>
           <button class="sec" onclick="exportLogsCsv()">Exportar CSV</button>
-          <button class="danger" onclick="clearLogs()">Limpar Registos</button>
+          <button id="clearLogsBtn" class="danger" onclick="clearLogs()">Limpar Registos</button>
         </div>
       </div>
       <div style="overflow-x:auto;">
@@ -2293,12 +2384,18 @@ def admin_dashboard_page() -> HTMLResponse:
       </div>
     </div>
 
+    <div class="card" style="padding:12px 16px;">
+      <div class="row" style="grid-template-columns:1fr;">
+        <div><label>Pesquisar Utilizadores ou Equações</label><input id="mgmtSearch" oninput="renderMgmt()" placeholder="Filtrar por username, email, título ou expressão..." /></div>
+      </div>
+    </div>
+
     <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(420px,1fr));">
       <div class="card">
         <h2 style="margin-top:0;font-size:1.05rem;">Gestão Remota — Utilizadores</h2>
         <div style="overflow-x:auto;">
           <table>
-            <thead><tr><th>Utilizador</th><th>Email</th><th>Equações</th><th>Criado (UTC)</th></tr></thead>
+            <thead><tr><th>Utilizador</th><th>Email</th><th>Equações</th><th>Criado (UTC)</th><th>Ação</th></tr></thead>
             <tbody id="usersBody"></tbody>
           </table>
         </div>
@@ -2321,6 +2418,7 @@ const BASE = location.pathname.startsWith('/api') ? '/api' : '';
 let timer = null;
 let inFlight = false;
 let cfgDirty = false;
+let lastStats = null;
 const tok = () => sessionStorage.getItem('admin_jwt') || '';
 
 ['cfgMode', 'cfgMean', 'cfgMin', 'cfgHw', 'cfgRate'].forEach(id => {
@@ -2378,20 +2476,28 @@ function svcBadge(ok, label) {
 async function loadStats(force = false) {
   if (inFlight || (!force && document.hidden)) return;
   inFlight = true;
+  const banner = document.getElementById('connBanner');
   try {
-    const r = await fetch(BASE + '/admin/stats', { headers: {'Authorization': 'Bearer ' + tok()} });
+    const lim = parseInt((document.getElementById('fLimit') || {}).value || '25', 10);
+    const r = await fetch(BASE + '/admin/stats?limit=' + lim, { headers: {'Authorization': 'Bearer ' + tok()} });
     if (r.status === 401 || r.status === 403) { logout(); return; }
-    if (!r.ok) return;
+    if (!r.ok) {
+      banner.textContent = 'Erro ao atualizar métricas (' + r.status + '). A tentar novamente...';
+      banner.classList.remove('hidden');
+      return;
+    }
+    banner.classList.add('hidden');
     const d = await r.json();
+    lastStats = d;
     const s = d.services, sum = d.summary, cfg = d.config;
 
     const ocrOk = !!(s.ocr && s.ocr.reachable && s.ocr.model_loaded);
     const fbOk = !!(s.ocr_fallback && s.ocr_fallback.reachable && s.ocr_fallback.model_loaded);
     document.getElementById('healthGrid').innerHTML = `
       <div class="card"><div class="muted">API FastAPI</div><div class="kpi">${svcBadge(true, 'ONLINE')}</div></div>
-      <div class="card"><div class="muted">Base de Dados (${s.database.engine})</div><div class="kpi">${svcBadge(s.database.status==='ok', s.database.status.toUpperCase())}</div></div>
-      <div class="card"><div class="muted">OCR Primário (${s.ocr.backend || 'keras'})</div><div class="kpi">${svcBadge(ocrOk, ocrOk ? ('READY · ' + (s.ocr.device||'')) : 'OFFLINE')}</div></div>
-      <div class="card"><div class="muted">OCR Fallback (${s.ocr_fallback.backend || 'qwen'})</div><div class="kpi">${svcBadge(fbOk, fbOk ? ('READY · ' + (s.ocr_fallback.device||'')) : (s.ocr_fallback.status || 'OFFLINE'))}</div></div>
+      <div class="card"><div class="muted">Base de Dados (${esc(s.database.engine)})</div><div class="kpi">${svcBadge(s.database.status==='ok', esc(s.database.status.toUpperCase()))}</div></div>
+      <div class="card"><div class="muted">OCR Primário (${esc(s.ocr.backend || 'keras')})</div><div class="kpi">${svcBadge(ocrOk, ocrOk ? ('READY · ' + esc(s.ocr.device||'')) : 'OFFLINE')}</div></div>
+      <div class="card"><div class="muted">OCR Fallback (${esc(s.ocr_fallback.backend || 'qwen')})</div><div class="kpi">${svcBadge(fbOk, fbOk ? ('READY · ' + esc(s.ocr_fallback.device||'')) : esc(s.ocr_fallback.status || 'OFFLINE'))}</div></div>
     `;
 
     const kLat = sum.avg_keras_latency_ms !== null && sum.avg_keras_latency_ms !== undefined ? sum.avg_keras_latency_ms + 'ms' : '—';
@@ -2403,6 +2509,8 @@ async function loadStats(force = false) {
       <div class="card"><div class="muted">Latência Média (Keras / Qwen)</div><div class="kpi">${kLat} <span class="muted">/ ${qLat}</span></div></div>
       <div class="card"><div class="muted">Confiança Média Keras</div><div class="kpi">${sum.avg_confidence !== null ? (sum.avg_confidence*100).toFixed(1)+'%' : '—'}</div></div>
     `;
+
+    renderLatencyChart(d.latency_series || []);
 
     const reasons = Object.entries(d.fallback_reasons || {});
     const maxR = reasons.reduce((m, [, c]) => Math.max(m, c), 1);
@@ -2422,47 +2530,128 @@ async function loadStats(force = false) {
       document.getElementById('cfgRate').value = cfg.ocr_rate_limit_per_min;
     }
 
-    document.getElementById('logsBody').innerHTML = (d.recent_logs || []).map(l => `
-      <tr>
-        <td>${(l.created_at||'').slice(11,19)}</td>
-        <td>${esc(l.requested_mode)}</td>
-        <td><b>${esc(l.backend)}</b></td>
-        <td>${l.fallback_used ? '<span class="badge warn">SIM</span>' : 'não'}</td>
-        <td class="muted">${esc(l.fallback_reason || '—')}</td>
-        <td>${l.confidence !== null && l.confidence !== undefined ? ((l.confidence*100).toFixed(1)+'%' + (l.min_token_prob !== null && l.min_token_prob !== undefined ? ' <span class="muted">(mín '+(l.min_token_prob*100).toFixed(1)+'%)</span>' : '')) : '—'}</td>
-        <td>${l.latency_ms !== null && l.latency_ms !== undefined ? l.latency_ms+' ms' : '—'}</td>
-        <td>${l.success ? '<span class="badge ok">OK</span>' : '<span class="badge err">ERRO</span>'}</td>
-      </tr>
-    `).join('') || '<tr><td colspan="8" class="muted">Sem registos OCR ainda.</td></tr>';
-
-    document.getElementById('usersBody').innerHTML = (d.users || []).map(u => `
-      <tr>
-        <td><b>${esc(u.username)}</b></td>
-        <td class="muted">${esc(u.email)}</td>
-        <td>${u.eq_count}</td>
-        <td class="muted">${(u.created_at||'').slice(0,10)}</td>
-      </tr>
-    `).join('') || '<tr><td colspan="4" class="muted">Sem utilizadores.</td></tr>';
-
-    document.getElementById('eqsBody').innerHTML = (d.equations || []).map(e => `
-      <tr>
-        <td><b>${esc(e.title)}</b></td>
-        <td class="muted" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(e.expression)}</td>
-        <td class="muted">${esc(e.owner_username || 'pública')}</td>
-        <td>${e.id === 'eq_1' ? '<span class="muted">padrão</span>' : `<button class="danger" data-eq-id="${esc(e.id)}" onclick="deleteEq(this.dataset.eqId)">Eliminar</button>`}</td>
-      </tr>
-    `).join('') || '<tr><td colspan="4" class="muted">Sem equações.</td></tr>';
-
+    renderLogs();
+    renderMgmt();
     document.getElementById('lastUpdate').textContent = 'Atualizado às ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    banner.textContent = 'Ligação perdida com o servidor. A tentar reconectar...';
+    banner.classList.remove('hidden');
   } finally {
     inFlight = false;
   }
 }
 
+function renderLatencyChart(series) {
+  const el = document.getElementById('latencyChart');
+  const pts = (series || []).filter(l => l.latency_ms !== null && l.latency_ms !== undefined).slice(0, 1000).reverse();
+  window._latPts = pts;
+  if (!pts.length) { el.innerHTML = '<span class="muted">Sem registos para gráfico.</span>'; return; }
+  const maxMs = Math.max(...pts.map(p => p.latency_ms), 1);
+  const w = 1000, h = 100;
+  const step = w / pts.length;
+  const bw = Math.max(0.8, step * 0.85);
+  const bars = pts.map((p, i) => {
+    const bh = Math.max(2, (p.latency_ms / maxMs) * (h - 10));
+    const x = (i * step).toFixed(2);
+    const y = (h - bh).toFixed(2);
+    const fill = p.backend === 'qwen' ? '#f59e0b' : '#38bdf8';
+    return `<rect x="${x}" y="${y}" width="${bw.toFixed(2)}" height="${bh.toFixed(2)}" fill="${fill}"/>`;
+  }).join('');
+  el.innerHTML = `<div class="chart-wrap"><svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" onmousemove="onLatHover(event, this)" onmouseleave="onLatLeave()" style="width:100%;height:105px;display:block;cursor:crosshair;">${bars}<line id="latCross" x1="0" y1="0" x2="0" y2="${h}" stroke="#f8fafc" stroke-width="1.5" opacity="0"/></svg><div id="latTip" class="chart-tip hidden"></div></div><div class="muted" style="display:flex;justify-content:space-between;margin-top:4px;"><span><span style="color:#38bdf8;">&#9632;</span> keras &nbsp;<span style="color:#f59e0b;">&#9632;</span> qwen</span><span>N=${pts.length} · Máx: ${maxMs.toFixed(0)} ms</span></div>`;
+}
+
+function onLatHover(ev, svg) {
+  const pts = window._latPts || [];
+  const tip = document.getElementById('latTip');
+  const cross = document.getElementById('latCross');
+  if (!pts.length || !tip) return;
+  const rect = svg.getBoundingClientRect();
+  const relX = Math.max(0, Math.min(rect.width - 1, ev.clientX - rect.left));
+  const idx = Math.min(pts.length - 1, Math.max(0, Math.floor((relX / rect.width) * pts.length)));
+  const p = pts[idx];
+  if (cross) {
+    const cx = ((idx + 0.5) * (1000 / pts.length)).toFixed(2);
+    cross.setAttribute('x1', cx);
+    cross.setAttribute('x2', cx);
+    cross.setAttribute('opacity', '0.75');
+  }
+  const conf = p.confidence !== null && p.confidence !== undefined
+    ? (p.confidence * 100).toFixed(1) + '%' + (p.min_token_prob !== null && p.min_token_prob !== undefined ? ' (mín ' + (p.min_token_prob * 100).toFixed(1) + '%)' : '')
+    : '—';
+  const fb = p.fallback_used ? ('SIM' + (p.fallback_reason ? ' · ' + esc(p.fallback_reason) : '')) : 'não';
+  tip.innerHTML = `<div><b>#${idx + 1}</b> · ${(p.created_at || '').slice(0, 19).replace('T', ' ')} UTC</div><div>Backend: <b>${esc(p.backend)}</b> (${esc(p.requested_mode || 'auto')}) · <b>${p.latency_ms} ms</b></div><div>Confiança Keras: ${conf}</div><div>Fallback: ${fb} · Estado: ${p.success ? 'OK' : 'ERRO'}</div>`;
+  tip.classList.remove('hidden');
+  const flipLeft = relX > rect.width * 0.6;
+  tip.style.left = flipLeft ? 'auto' : Math.min(rect.width - 20, relX + 12) + 'px';
+  tip.style.right = flipLeft ? Math.max(8, rect.width - relX + 12) + 'px' : 'auto';
+}
+
+function onLatLeave() {
+  const tip = document.getElementById('latTip');
+  const cross = document.getElementById('latCross');
+  if (tip) tip.classList.add('hidden');
+  if (cross) cross.setAttribute('opacity', '0');
+}
+
+function renderLogs() {
+  if (!lastStats) return;
+  const fb = document.getElementById('fBackend').value;
+  const ff = document.getElementById('fFallback').value;
+  const fs = document.getElementById('fStatus').value;
+  const rows = (lastStats.recent_logs || []).filter(l => {
+    if (fb && l.backend !== fb) return false;
+    if (ff !== '' && String(l.fallback_used ? 1 : 0) !== ff) return false;
+    if (fs !== '' && String(l.success ? 1 : 0) !== fs) return false;
+    return true;
+  });
+  document.getElementById('logsBody').innerHTML = rows.map(l => `
+    <tr>
+      <td>${(l.created_at||'').slice(11,19)}</td>
+      <td>${esc(l.requested_mode)}</td>
+      <td><b>${esc(l.backend)}</b></td>
+      <td>${l.fallback_used ? '<span class="badge warn">SIM</span>' : 'não'}</td>
+      <td class="muted">${esc(l.fallback_reason || '—')}</td>
+      <td>${l.confidence !== null && l.confidence !== undefined ? ((l.confidence*100).toFixed(1)+'%' + (l.min_token_prob !== null && l.min_token_prob !== undefined ? ' <span class="muted">(mín '+(l.min_token_prob*100).toFixed(1)+'%)</span>' : '')) : '—'}</td>
+      <td>${l.latency_ms !== null && l.latency_ms !== undefined ? l.latency_ms+' ms' : '—'}</td>
+      <td>${l.success ? '<span class="badge ok">OK</span>' : '<span class="badge err">ERRO</span>'}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="8" class="muted">Sem registos correspondentes.</td></tr>';
+}
+
+function renderMgmt() {
+  if (!lastStats) return;
+  const q = (document.getElementById('mgmtSearch').value || '').trim().toLowerCase();
+  const users = (lastStats.users || []).filter(u => !q || (u.username||'').toLowerCase().includes(q) || (u.email||'').toLowerCase().includes(q));
+  const eqs = (lastStats.equations || []).filter(e => !q || (e.title||'').toLowerCase().includes(q) || (e.expression||'').toLowerCase().includes(q) || (e.owner_username||'').toLowerCase().includes(q));
+
+  document.getElementById('usersBody').innerHTML = users.map(u => `
+    <tr>
+      <td><b>${esc(u.username)}</b></td>
+      <td class="muted">${esc(u.email)}</td>
+      <td>${u.eq_count}</td>
+      <td class="muted">${(u.created_at||'').slice(0,10)}</td>
+      <td><button class="danger" data-user-id="${esc(u.id)}" onclick="deleteUser(this.dataset.userId, this)">Eliminar</button></td>
+    </tr>
+  `).join('') || '<tr><td colspan="5" class="muted">Sem utilizadores.</td></tr>';
+
+  document.getElementById('eqsBody').innerHTML = eqs.map(e => `
+    <tr>
+      <td><b>${esc(e.title)}</b></td>
+      <td class="muted" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(e.expression)}</td>
+      <td class="muted">${esc(e.owner_username || 'pública')}</td>
+      <td>${e.id === 'eq_1' ? '<span class="muted">padrão</span>' : `<button class="danger" data-eq-id="${esc(e.id)}" onclick="deleteEq(this.dataset.eqId, this)">Eliminar</button>`}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="4" class="muted">Sem equações.</td></tr>';
+}
+
 async function clearLogs() {
   if (!confirm('Limpar todos os registos de OCR?')) return;
-  const r = await fetch(BASE + '/admin/logs', { method: 'DELETE', headers: {'Authorization': 'Bearer ' + tok()} });
-  if (r.ok) loadStats(true);
+  const btn = document.getElementById('clearLogsBtn');
+  btn.disabled = true;
+  try {
+    const r = await fetch(BASE + '/admin/logs', { method: 'DELETE', headers: {'Authorization': 'Bearer ' + tok()} });
+    if (r.ok) loadStats(true);
+  } finally { btn.disabled = false; }
 }
 
 async function exportLogsCsv() {
@@ -2475,30 +2664,91 @@ async function exportLogsCsv() {
   URL.revokeObjectURL(url);
 }
 
-async function deleteEq(id) {
+async function deleteEq(id, btn) {
   if (!confirm('Eliminar a equação ' + id + '?')) return;
-  const r = await fetch(BASE + '/admin/equations/' + encodeURIComponent(id), {
-    method: 'DELETE', headers: {'Authorization': 'Bearer ' + tok()}
-  });
-  if (r.ok) loadStats(true);
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch(BASE + '/admin/equations/' + encodeURIComponent(id), {
+      method: 'DELETE', headers: {'Authorization': 'Bearer ' + tok()}
+    });
+    if (r.ok) loadStats(true);
+  } finally { if (btn) btn.disabled = false; }
+}
+
+async function deleteUser(id, btn) {
+  if (!confirm('Eliminar utilizador ' + id + ' e todas as suas equações?')) return;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch(BASE + '/admin/users/' + encodeURIComponent(id), {
+      method: 'DELETE', headers: {'Authorization': 'Bearer ' + tok()}
+    });
+    if (r.ok) loadStats(true);
+  } finally { if (btn) btn.disabled = false; }
+}
+
+async function runOcrTest() {
+  const fileEl = document.getElementById('ocrTestFile');
+  const outEl = document.getElementById('ocrTestOut');
+  const btn = document.getElementById('ocrTestBtn');
+  if (!fileEl.files || !fileEl.files[0]) { outEl.textContent = 'Selecione uma imagem primeiro.'; return; }
+  const mode = document.getElementById('ocrTestMode').value;
+  const fd = new FormData();
+  fd.append('file', fileEl.files[0]);
+  btn.disabled = true;
+  outEl.textContent = 'A processar OCR...';
+  try {
+    const r = await fetch(BASE + '/admin/ocr/test?mode=' + encodeURIComponent(mode), {
+      method: 'POST', headers: {'Authorization': 'Bearer ' + tok()}, body: fd
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { outEl.innerHTML = `<span style="color:var(--err);">${esc(formatError(d.detail, 'Erro no OCR'))}</span>`; return; }
+    const confStr = d.confidence !== null && d.confidence !== undefined ? `${(d.confidence*100).toFixed(1)}%` + (d.min_token_prob !== null && d.min_token_prob !== undefined ? ` (mín ${(d.min_token_prob*100).toFixed(1)}%)` : '') : '—';
+    outEl.innerHTML = `<div class="mono">${esc(d.latex)}</div><div class="muted" style="margin-top:6px;">Backend: <b>${esc(d.backend)}</b> · Fallback: ${d.fallback_used ? esc(d.fallback_reason || 'sim') : 'não'} · Confiança: ${confStr} · Latência: ${d.latency_ms ?? '—'} ms</div>`;
+    loadStats(true);
+  } finally { btn.disabled = false; }
+}
+
+function resetDefaults() {
+  document.getElementById('cfgMode').value = 'auto';
+  document.getElementById('cfgMean').value = '0.82';
+  document.getElementById('cfgMin').value = '0.30';
+  document.getElementById('cfgHw').value = '0.0';
+  document.getElementById('cfgRate').value = '15';
+  cfgDirty = true;
+  document.getElementById('cfgMsg').textContent = 'Valores padrão preenchidos. Clique em Guardar Config para aplicar.';
 }
 
 async function saveConfig() {
-  const payload = {
-    ocr_default_mode: document.getElementById('cfgMode').value,
-    keras_fallback_mean_prob: parseFloat(document.getElementById('cfgMean').value),
-    keras_fallback_min_prob: parseFloat(document.getElementById('cfgMin').value),
-    keras_max_hw_ratio: parseFloat(document.getElementById('cfgHw').value),
-    ocr_rate_limit_per_min: parseInt(document.getElementById('cfgRate').value, 10),
-  };
-  const r = await fetch(BASE + '/admin/config', {
-    method: 'PATCH',
-    headers: {'Content-Type':'application/json', 'Authorization':'Bearer ' + tok()},
-    body: JSON.stringify(payload)
-  });
-  const d = await r.json().catch(() => ({}));
-  document.getElementById('cfgMsg').textContent = r.ok ? 'Configuração guardada e aplicada em tempo real.' : formatError(d.detail, 'Erro ao guardar.');
-  if (r.ok) { cfgDirty = false; loadStats(true); }
+  const mean = parseFloat(document.getElementById('cfgMean').value);
+  const minP = parseFloat(document.getElementById('cfgMin').value);
+  const hw = parseFloat(document.getElementById('cfgHw').value);
+  const rate = parseInt(document.getElementById('cfgRate').value, 10);
+  const msgEl = document.getElementById('cfgMsg');
+  if (Number.isNaN(mean) || mean < 0 || mean > 1 || Number.isNaN(minP) || minP < 0 || minP > 1) {
+    msgEl.textContent = 'As confianças devem estar entre 0 e 1.'; return;
+  }
+  if (Number.isNaN(hw) || hw < 0 || hw > 5 || Number.isNaN(rate) || rate < 1 || rate > 300) {
+    msgEl.textContent = 'Aspect ratio (0–5) ou rate limit (1–300) inválido.'; return;
+  }
+  const btn = document.getElementById('saveCfgBtn');
+  btn.disabled = true;
+  try {
+    const payload = {
+      ocr_default_mode: document.getElementById('cfgMode').value,
+      keras_fallback_mean_prob: mean,
+      keras_fallback_min_prob: minP,
+      keras_max_hw_ratio: hw,
+      ocr_rate_limit_per_min: rate,
+    };
+    const r = await fetch(BASE + '/admin/config', {
+      method: 'PATCH',
+      headers: {'Content-Type':'application/json', 'Authorization':'Bearer ' + tok()},
+      body: JSON.stringify(payload)
+    });
+    const d = await r.json().catch(() => ({}));
+    msgEl.textContent = r.ok ? 'Configuração guardada e aplicada em tempo real.' : formatError(d.detail, 'Erro ao guardar.');
+    if (r.ok) { cfgDirty = false; loadStats(true); }
+  } finally { btn.disabled = false; }
 }
 
 function restartTimer() {
