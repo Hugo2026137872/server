@@ -52,6 +52,14 @@ OCR_FALLBACK_CONCURRENCY = max(1, int(os.getenv("OCR_FALLBACK_CONCURRENCY", "1")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin").strip()
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin")
+if USE_POSTGRES and ADMIN_PASSWORD == "admin":
+    logger.warning("ADMIN_PASSWORD is set to the default 'admin'; change it in .env for production.")
+CORS_ALLOW_ORIGINS_RAW = os.getenv("CORS_ALLOW_ORIGINS", "*").strip()
+CORS_ALLOW_ORIGINS = (
+    ["*"]
+    if not CORS_ALLOW_ORIGINS_RAW or CORS_ALLOW_ORIGINS_RAW == "*"
+    else [o.strip() for o in CORS_ALLOW_ORIGINS_RAW.split(",") if o.strip()]
+)
 _ocr_semaphore = asyncio.Semaphore(OCR_MAX_CONCURRENCY)
 _ocr_fallback_semaphore = asyncio.Semaphore(OCR_FALLBACK_CONCURRENCY)
 
@@ -62,7 +70,8 @@ _rate_limit_buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
 def _get_client_ip(request: Request) -> str:
     forwarded = request.headers.get("x-forwarded-for", "").strip()
     if forwarded:
-        return forwarded.split(",")[0].strip()
+        # Use the rightmost IP appended by the trusted reverse proxy (Caddy), never client-spoofed leftmost IPs.
+        return forwarded.split(",")[-1].strip()
     return request.client.host if request.client else "unknown"
 
 
@@ -70,6 +79,14 @@ def _enforce_rate_limit(bucket: str, key: str, max_requests: int, window_seconds
     now = time.monotonic()
     cutoff = now - window_seconds
     with _rate_limit_lock:
+        if len(_rate_limit_buckets) > 2000:
+            stale_cutoff = now - 3600.0
+            stale_keys = [
+                k for k, dq in _rate_limit_buckets.items()
+                if not dq or dq[-1] < stale_cutoff
+            ]
+            for k in stale_keys:
+                del _rate_limit_buckets[k]
         q = _rate_limit_buckets[(bucket, key)]
         while q and q[0] <= cutoff:
             q.popleft()
@@ -99,7 +116,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ALLOW_ORIGINS,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -787,9 +804,10 @@ def health_check() -> dict[str, str]:
         with closing(get_connection()) as conn:
             conn.execute("SELECT 1").fetchone()
     except Exception as exc:
+        logger.warning("Database health check failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Base de dados indisponível: {exc}",
+            detail="Base de dados indisponível.",
         ) from exc
     return {
         "status": "ok",
@@ -812,9 +830,10 @@ async def ocr_health_check() -> dict[str, Any]:
     except HTTPException:
         raise
     except httpx.HTTPError as exc:
+        logger.warning("OCR health check failed: %s", exc)
         raise HTTPException(
             status_code=503,
-            detail=f"Serviço de OCR indisponível: {exc}",
+            detail="Serviço de OCR indisponível.",
         ) from exc
 
     if OCR_FALLBACK_URL:
@@ -827,7 +846,8 @@ async def ocr_health_check() -> dict[str, Any]:
             else:
                 fb_payload = {"reachable": False, "status_code": fb_resp.status_code}
         except httpx.HTTPError as exc:
-            fb_payload = {"reachable": False, "error": str(exc)}
+            logger.warning("OCR fallback health check failed: %s", exc)
+            fb_payload = {"reachable": False, "status": "unreachable"}
         payload["fallback"] = fb_payload
 
     return payload
@@ -860,9 +880,10 @@ async def _call_ocr_service(
             detail="Tempo limite excedido no serviço de OCR.",
         ) from exc
     except httpx.HTTPError as exc:
+        logger.warning("OCR communication error: %s", exc)
         raise HTTPException(
             status_code=502,
-            detail=f"Erro de comunicação com o serviço de OCR: {exc}",
+            detail="Erro de comunicação com o serviço de OCR.",
         ) from exc
 
     if resp.status_code != 200:
@@ -1261,9 +1282,13 @@ def update_equation(
             created = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
             return row_to_equation(created)
 
-        if row["user_id"] is not None:
-            if current_user is None or row["user_id"] != current_user["id"]:
-                raise HTTPException(status_code=403, detail="Sem permissão para editar esta equação.")
+        if current_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Autenticação obrigatória para editar equações.",
+            )
+        if row["user_id"] is None or row["user_id"] != current_user["id"]:
+            raise HTTPException(status_code=403, detail="Sem permissão para editar esta equação.")
 
         title = body.title.strip() if (body.title and body.title.strip()) else row["title"]
         if row["user_id"] is not None:
@@ -1497,6 +1522,15 @@ def equation_variables_control_page(
     )
 
 
+def _safe_json_for_script(value: Any) -> str:
+    return (
+        json.dumps(value)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
 def _render_control_html(
     eq: EquationResponse,
     initial_api_key: str = "",
@@ -1511,7 +1545,7 @@ def _render_control_html(
         filtered_params = {k: v for k, v in eq.params.items() if k.lower() in allowed_set}
     else:
         filtered_params = dict(eq.params)
-    vars_json = json.dumps(filtered_params)
+    vars_json = _safe_json_for_script(filtered_params)
     empty_msg = (
         "Nenhuma variável selecionada para controlo remoto."
         if allowed_vars is not None
@@ -1550,9 +1584,9 @@ def _render_control_html(
     <div id="status" class="status">Pronto</div>
   </div>
   <script>
-    const eqId = {json.dumps(eq.id)};
+    const eqId = {_safe_json_for_script(eq.id)};
     const vars = {vars_json};
-    const shareToken = {json.dumps(share_token)};
+    const shareToken = {_safe_json_for_script(share_token)};
     const shareExpMs = {share_exp_ms_js};
     const serverNowMs = {server_now_ms};
     const clockOffsetMs = serverNowMs - Date.now();
@@ -1883,6 +1917,7 @@ def get_public_runtime_config() -> dict[str, Any]:
 @router.post("/admin/login")
 def admin_login(request: Request, body: AdminLoginRequest) -> dict[str, str]:
     _enforce_rate_limit("admin_login", _get_client_ip(request), max_requests=10, window_seconds=60)
+    _enforce_rate_limit("admin_login_global", "all", max_requests=25, window_seconds=60)
     ok_user = hmac.compare_digest(body.username.strip(), ADMIN_USERNAME)
     ok_pass = hmac.compare_digest(body.password, ADMIN_PASSWORD)
     if not (ok_user and ok_pass):
