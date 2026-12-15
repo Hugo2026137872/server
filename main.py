@@ -432,6 +432,7 @@ def generate_api_key() -> tuple[str, str, str]:
 def create_access_token(user_id: str, username: str) -> str:
     now = datetime.now(timezone.utc)
     payload = {
+        "typ": "access",
         "sub": user_id,
         "username": username,
         "iat": int(now.timestamp()),
@@ -453,7 +454,7 @@ def decode_token(token: str) -> dict[str, Any]:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token de autenticação inválido.",
         )
-    if payload.get("typ") == "share":
+    if payload.get("typ") in {"share", "admin"} or payload.get("role") == "admin":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token de autenticação inválido.",
@@ -555,6 +556,7 @@ def require_user(user: Optional[dict[str, Any]] = Depends(get_optional_user)) ->
 def create_admin_token(username: str) -> str:
     now = datetime.now(timezone.utc)
     payload = {
+        "typ": "admin",
         "sub": username,
         "role": "admin",
         "iat": int(now.timestamp()),
@@ -582,7 +584,7 @@ def require_admin(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token de administrador inválido ou expirado.",
         ) from exc
-    if payload.get("role") != "admin":
+    if payload.get("role") != "admin" or payload.get("typ") not in {None, "admin"}:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Acesso restrito ao administrador.",
@@ -670,9 +672,36 @@ def build_effective_params(
     return result
 
 
+EQUATION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+MAX_EQUATION_VARS = 32
+
+
+def _validate_equation_title(title: str) -> str:
+    cleaned = title.strip()
+    if not cleaned or len(cleaned) > 256:
+        raise HTTPException(
+            status_code=400,
+            detail="O nome da equação deve ter entre 1 e 256 caracteres.",
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise HTTPException(
+            status_code=400,
+            detail="O nome da equação contém caracteres de controlo inválidos.",
+        )
+    return cleaned
+
+
+def _validate_vars_count(mapping: dict[str, float]) -> None:
+    if len(mapping) > MAX_EQUATION_VARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Número máximo de variáveis excedido (máx. {MAX_EQUATION_VARS}).",
+        )
+
+
 class CreateEquationRequest(BaseModel):
-    title: Optional[str] = None
-    expression: str = Field(..., min_length=1)
+    title: Optional[str] = Field(default=None, max_length=256)
+    expression: str = Field(..., min_length=1, max_length=500)
     a: float = 1.0
     b: float = 1.0
     c: float = 0.0
@@ -680,8 +709,8 @@ class CreateEquationRequest(BaseModel):
 
 
 class UpdateEquationRequest(BaseModel):
-    title: Optional[str] = None
-    expression: str = Field(..., min_length=1)
+    title: Optional[str] = Field(default=None, max_length=256)
+    expression: str = Field(..., min_length=1, max_length=500)
     a: float = 1.0
     b: float = 1.0
     c: float = 0.0
@@ -1191,8 +1220,11 @@ def create_equation(
     body: CreateEquationRequest,
     current_user: dict[str, Any] = Depends(require_user),
 ) -> EquationResponse:
+    _enforce_rate_limit("create_eq", current_user["id"], max_requests=30, window_seconds=60)
+    _validate_vars_count(body.params)
     expr = body.expression.strip()
-    title = (body.title or f"z = f(x, y) = {expr}").strip()
+    raw_title = body.title if (body.title and body.title.strip()) else f"z = f(x, y) = {expr}"
+    title = _validate_equation_title(raw_title)
     eq_id = f"eq_{uuid.uuid4().hex[:10]}"
     now = datetime.now(timezone.utc).isoformat()
     effective_params = build_effective_params(expr, body.params, body.a, body.b, body.c)
@@ -1241,6 +1273,9 @@ def update_equation(
     body: UpdateEquationRequest,
     current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
 ) -> EquationResponse:
+    if not EQUATION_ID_RE.match(equation_id):
+        raise HTTPException(status_code=400, detail="ID de equação inválido.")
+    _validate_vars_count(body.params)
     expr = body.expression.strip()
     now = datetime.now(timezone.utc).isoformat()
     effective_params = build_effective_params(expr, body.params, body.a, body.b, body.c)
@@ -1260,7 +1295,8 @@ def update_equation(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Autenticação obrigatória para criar equações.",
                 )
-            title = (body.title or f"z = f(x, y) = {expr}").strip()
+            raw_title = body.title if (body.title and body.title.strip()) else f"z = f(x, y) = {expr}"
+            title = _validate_equation_title(raw_title)
             conn.execute(
                 """
                 INSERT INTO equations (id, user_id, title, expression, a, b, c, params_json, updated_at)
@@ -1290,7 +1326,10 @@ def update_equation(
         if row["user_id"] is None or row["user_id"] != current_user["id"]:
             raise HTTPException(status_code=403, detail="Sem permissão para editar esta equação.")
 
-        title = body.title.strip() if (body.title and body.title.strip()) else row["title"]
+        if body.title and body.title.strip():
+            title = _validate_equation_title(body.title)
+        else:
+            title = row["title"]
         if row["user_id"] is not None:
             conflict = conn.execute(
                 "SELECT id FROM equations WHERE user_id = ? AND LOWER(title) = LOWER(?) AND id != ?",
@@ -1386,6 +1425,7 @@ def _apply_variable_updates(
     api_key: Optional[str],
     share_token: Optional[str] = None,
 ) -> EquationResponse:
+    _validate_vars_count(updates)
     now = datetime.now(timezone.utc).isoformat()
     with closing(get_connection()) as conn:
         row = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
@@ -2077,6 +2117,12 @@ def clear_admin_logs(
     return {"status": "cleared"}
 
 
+def _csv_safe(val: Any) -> Any:
+    if isinstance(val, str) and val[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + val
+    return val
+
+
 @router.get("/admin/logs/export")
 def export_admin_logs_csv(
     _admin: dict[str, Any] = Depends(require_admin),
@@ -2098,8 +2144,17 @@ def export_admin_logs_csv(
     ])
     for r in rows:
         writer.writerow([
-            r["id"], r["user_id"], r["requested_mode"], r["backend"], r["fallback_used"],
-            r["fallback_reason"], r["confidence"], r["min_token_prob"], r["latency_ms"], r["success"], r["created_at"],
+            _csv_safe(r["id"]),
+            _csv_safe(r["user_id"]),
+            _csv_safe(r["requested_mode"]),
+            _csv_safe(r["backend"]),
+            r["fallback_used"],
+            _csv_safe(r["fallback_reason"]),
+            r["confidence"],
+            r["min_token_prob"],
+            r["latency_ms"],
+            r["success"],
+            _csv_safe(r["created_at"]),
         ])
     return Response(
         content=buf.getvalue(),
@@ -2394,7 +2449,7 @@ async function loadStats(force = false) {
         <td><b>${esc(e.title)}</b></td>
         <td class="muted" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(e.expression)}</td>
         <td class="muted">${esc(e.owner_username || 'pública')}</td>
-        <td>${e.id === 'eq_1' ? '<span class="muted">padrão</span>' : `<button class="danger" onclick="deleteEq('${esc(e.id)}')">Eliminar</button>`}</td>
+        <td>${e.id === 'eq_1' ? '<span class="muted">padrão</span>' : `<button class="danger" data-eq-id="${esc(e.id)}" onclick="deleteEq(this.dataset.eqId)">Eliminar</button>`}</td>
       </tr>
     `).join('') || '<tr><td colspan="4" class="muted">Sem equações.</td></tr>';
 

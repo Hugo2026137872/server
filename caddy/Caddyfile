@@ -7,6 +7,8 @@
 		-Server
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 	}
 
 	@ocr path /ocr/* /api/ocr/*
