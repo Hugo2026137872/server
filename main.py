@@ -14,11 +14,18 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
 import threading
 import time
 from typing import Any, Optional
 import uuid
+
+try:
+    import psutil
+    psutil.cpu_percent(interval=None)
+except ImportError:
+    psutil = None
 
 from fastapi import APIRouter, Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -60,7 +67,7 @@ CORS_ALLOW_ORIGINS = (
     if not CORS_ALLOW_ORIGINS_RAW or CORS_ALLOW_ORIGINS_RAW == "*"
     else [o.strip() for o in CORS_ALLOW_ORIGINS_RAW.split(",") if o.strip()]
 )
-_ocr_semaphore = asyncio.Semaphore(OCR_MAX_CONCURRENCY)
+_ocr_semaphore = asyncio.Semaphore(max(OCR_MAX_CONCURRENCY, 6))
 _ocr_fallback_semaphore = asyncio.Semaphore(OCR_FALLBACK_CONCURRENCY)
 
 _rate_limit_lock = threading.Lock()
@@ -256,6 +263,7 @@ def _init_db_once() -> None:
                 fallback_reason TEXT NULL,
                 confidence DOUBLE PRECISION NULL,
                 min_token_prob DOUBLE PRECISION NULL,
+                latex TEXT NULL,
                 latency_ms DOUBLE PRECISION NULL,
                 success INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL
@@ -264,6 +272,7 @@ def _init_db_once() -> None:
         )
         if USE_POSTGRES:
             conn.execute("ALTER TABLE ocr_logs ADD COLUMN IF NOT EXISTS min_token_prob DOUBLE PRECISION NULL")
+            conn.execute("ALTER TABLE ocr_logs ADD COLUMN IF NOT EXISTS latex TEXT NULL")
         else:
             ocr_cols = {
                 row["name"]
@@ -271,6 +280,8 @@ def _init_db_once() -> None:
             }
             if "min_token_prob" not in ocr_cols:
                 conn.execute("ALTER TABLE ocr_logs ADD COLUMN min_token_prob DOUBLE PRECISION NULL")
+            if "latex" not in ocr_cols:
+                conn.execute("ALTER TABLE ocr_logs ADD COLUMN latex TEXT NULL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS system_config (
@@ -308,6 +319,16 @@ _DEFAULT_SYSTEM_CONFIG: dict[str, Any] = {
     "keras_fallback_min_prob": 0.30,
     "keras_max_hw_ratio": 0.0,
     "ocr_rate_limit_per_min": 15,
+    "keras_beam_size": 6,
+    "keras_use_tta": True,
+    "keras_clean_rgb": True,
+    "keras_min_workers": 1,
+    "keras_max_workers": 4,
+    "keras_idle_timeout_s": 120,
+    "qwen_num_beams": 1,
+    "qwen_max_new_tokens": 128,
+    "qwen_repetition_penalty": 1.05,
+    "qwen_clean_rgb": False,
 }
 
 
@@ -324,6 +345,25 @@ def get_system_config() -> dict[str, Any]:
                 cfg[fkey] = float(raw_map[fkey])
         if "ocr_rate_limit_per_min" in raw_map:
             cfg["ocr_rate_limit_per_min"] = max(1, int(float(raw_map["ocr_rate_limit_per_min"])))
+        if "keras_beam_size" in raw_map:
+            cfg["keras_beam_size"] = max(1, min(16, int(float(raw_map["keras_beam_size"]))))
+        if "keras_min_workers" in raw_map:
+            cfg["keras_min_workers"] = max(1, min(6, int(float(raw_map["keras_min_workers"]))))
+        if "keras_max_workers" in raw_map:
+            cfg["keras_max_workers"] = max(cfg["keras_min_workers"], min(6, int(float(raw_map["keras_max_workers"]))))
+        elif cfg["keras_max_workers"] < cfg["keras_min_workers"]:
+            cfg["keras_max_workers"] = cfg["keras_min_workers"]
+        if "keras_idle_timeout_s" in raw_map:
+            cfg["keras_idle_timeout_s"] = max(15, min(3600, int(float(raw_map["keras_idle_timeout_s"]))))
+        if "qwen_num_beams" in raw_map:
+            cfg["qwen_num_beams"] = max(1, min(8, int(float(raw_map["qwen_num_beams"]))))
+        if "qwen_max_new_tokens" in raw_map:
+            cfg["qwen_max_new_tokens"] = max(16, min(512, int(float(raw_map["qwen_max_new_tokens"]))))
+        if "qwen_repetition_penalty" in raw_map:
+            cfg["qwen_repetition_penalty"] = max(1.0, min(2.0, float(raw_map["qwen_repetition_penalty"])))
+        for bkey in ("keras_use_tta", "keras_clean_rgb", "qwen_clean_rgb"):
+            if bkey in raw_map:
+                cfg[bkey] = str(raw_map[bkey]).strip().lower() in {"1", "true", "yes", "on"}
     except Exception as exc:
         logger.warning("Failed to load system_config, using defaults: %s", exc)
     return cfg
@@ -357,15 +397,17 @@ def log_ocr_event(
     latency_ms: Optional[float],
     success: bool = True,
     min_token_prob: Optional[float] = None,
+    latex: Optional[str] = None,
 ) -> None:
+    clean_latex = (latex[:500] if latex is not None else None)
     try:
         with closing(get_connection()) as conn:
             conn.execute(
                 """
                 INSERT INTO ocr_logs (
                     id, user_id, requested_mode, backend, fallback_used,
-                    fallback_reason, confidence, min_token_prob, latency_ms, success, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    fallback_reason, confidence, min_token_prob, latex, latency_ms, success, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     f"ocr_{uuid.uuid4().hex[:12]}",
@@ -376,6 +418,7 @@ def log_ocr_event(
                     fallback_reason,
                     confidence,
                     min_token_prob,
+                    clean_latex,
                     latency_ms,
                     1 if success else 0,
                     datetime.now(timezone.utc).isoformat(),
@@ -825,6 +868,16 @@ class UpdateSystemConfigRequest(BaseModel):
     keras_fallback_min_prob: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     keras_max_hw_ratio: Optional[float] = Field(default=None, ge=0.0, le=5.0)
     ocr_rate_limit_per_min: Optional[int] = Field(default=None, ge=1, le=300)
+    keras_beam_size: Optional[int] = Field(default=None, ge=1, le=16)
+    keras_use_tta: Optional[bool] = None
+    keras_clean_rgb: Optional[bool] = None
+    keras_min_workers: Optional[int] = Field(default=None, ge=1, le=6)
+    keras_max_workers: Optional[int] = Field(default=None, ge=1, le=6)
+    keras_idle_timeout_s: Optional[int] = Field(default=None, ge=15, le=3600)
+    qwen_num_beams: Optional[int] = Field(default=None, ge=1, le=8)
+    qwen_max_new_tokens: Optional[int] = Field(default=None, ge=16, le=512)
+    qwen_repetition_penalty: Optional[float] = Field(default=None, ge=1.0, le=2.0)
+    qwen_clean_rgb: Optional[bool] = None
 
 
 @router.get("/health")
@@ -943,16 +996,25 @@ async def _execute_ocr_routing(
 
     filename = file.filename or "equation.jpg"
     content_type = file.content_type or "image/jpeg"
-    threshold_params = {
+    keras_params = {
         "min_mean_prob": cfg["keras_fallback_mean_prob"],
         "min_token_prob": cfg["keras_fallback_min_prob"],
         "max_hw_ratio": cfg["keras_max_hw_ratio"],
+        "beam_size": cfg["keras_beam_size"],
+        "use_tta": cfg["keras_use_tta"],
+        "clean_rgb": cfg["keras_clean_rgb"],
+    }
+    qwen_params = {
+        "num_beams": cfg["qwen_num_beams"],
+        "max_new_tokens": cfg["qwen_max_new_tokens"],
+        "repetition_penalty": cfg["qwen_repetition_penalty"],
+        "clean_rgb": cfg["qwen_clean_rgb"],
     }
 
     try:
         if effective_mode == "qwen" and OCR_FALLBACK_URL:
             fb_data = await _call_ocr_service(
-                OCR_FALLBACK_URL, _ocr_fallback_semaphore, filename, content, content_type
+                OCR_FALLBACK_URL, _ocr_fallback_semaphore, filename, content, content_type, params=qwen_params
             )
             res = OcrRecognizeResponse(
                 latex=fb_data.get("latex", ""),
@@ -964,18 +1026,19 @@ async def _execute_ocr_routing(
             log_ocr_event(
                 user_id, effective_mode, res.backend, True,
                 res.fallback_reason, res.confidence, res.latency_ms, success=True,
+                latex=res.latex,
             )
             return res
 
         data = await _call_ocr_service(
-            OCR_SERVICE_URL, _ocr_semaphore, filename, content, content_type, params=threshold_params
+            OCR_SERVICE_URL, _ocr_semaphore, filename, content, content_type, params=keras_params
         )
 
         if effective_mode == "auto" and data.get("needs_fallback") and OCR_FALLBACK_URL:
             reason = data.get("fallback_reason")
             try:
                 fb_data = await _call_ocr_service(
-                    OCR_FALLBACK_URL, _ocr_fallback_semaphore, filename, content, content_type
+                    OCR_FALLBACK_URL, _ocr_fallback_semaphore, filename, content, content_type, params=qwen_params
                 )
                 primary_ms = data.get("latency_ms") or 0.0
                 fb_ms = fb_data.get("latency_ms") or 0.0
@@ -991,7 +1054,7 @@ async def _execute_ocr_routing(
                 log_ocr_event(
                     user_id, effective_mode, res.backend, True,
                     res.fallback_reason, res.confidence, res.latency_ms, success=True,
-                    min_token_prob=res.min_token_prob,
+                    min_token_prob=res.min_token_prob, latex=res.latex,
                 )
                 return res
             except HTTPException:
@@ -1008,7 +1071,7 @@ async def _execute_ocr_routing(
                     log_ocr_event(
                         user_id, effective_mode, res.backend, False,
                         res.fallback_reason, res.confidence, res.latency_ms, success=True,
-                        min_token_prob=res.min_token_prob,
+                        min_token_prob=res.min_token_prob, latex=res.latex,
                     )
                     return res
                 raise
@@ -1025,7 +1088,7 @@ async def _execute_ocr_routing(
         log_ocr_event(
             user_id, effective_mode, res.backend, False,
             res.fallback_reason, res.confidence, res.latency_ms, success=True,
-            min_token_prob=res.min_token_prob,
+            min_token_prob=res.min_token_prob, latex=res.latex,
         )
         return res
     except HTTPException as exc:
@@ -1609,7 +1672,7 @@ def _render_control_html(
     share_exp_ms_js = str(share_exp_ts * 1000) if share_exp_ts is not None else "null"
     server_now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     page = f"""<!DOCTYPE html>
-<html lang="pt">
+<html lang="pt-PT">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -1981,6 +2044,83 @@ def admin_login(request: Request, body: AdminLoginRequest) -> dict[str, str]:
     }
 
 
+_hardware_history_lock = threading.Lock()
+_hardware_history: deque[dict[str, Any]] = deque(maxlen=120)
+_last_hw_sample_mono = 0.0
+
+
+def _get_hardware_stats(ocr_health: dict[str, Any], fb_health: dict[str, Any]) -> dict[str, Any]:
+    cpu_pct: Optional[float] = None
+    cpu_cores = os.cpu_count() or 1
+    ram_used_gb: Optional[float] = None
+    ram_total_gb: Optional[float] = None
+    ram_pct: Optional[float] = None
+
+    if psutil is not None:
+        try:
+            cpu_pct = round(float(psutil.cpu_percent(interval=None)), 1)
+            mem = psutil.virtual_memory()
+            ram_used_gb = round(mem.used / (1024 ** 3), 2)
+            ram_total_gb = round(mem.total / (1024 ** 3), 2)
+            ram_pct = round(float(mem.percent), 1)
+        except Exception:
+            pass
+
+    disk_used_gb: Optional[float] = None
+    disk_total_gb: Optional[float] = None
+    disk_pct: Optional[float] = None
+    try:
+        du = shutil.disk_usage("/")
+        disk_used_gb = round(du.used / (1024 ** 3), 1)
+        disk_total_gb = round(du.total / (1024 ** 3), 1)
+        disk_pct = round((du.used / du.total) * 100.0, 1) if du.total else None
+    except Exception:
+        pass
+
+    gpu: Optional[dict[str, Any]] = None
+    for candidate in (fb_health.get("gpu"), ocr_health.get("gpu")):
+        if isinstance(candidate, dict) and candidate.get("available"):
+            gpu = candidate
+            break
+
+    vram_pct: Optional[float] = None
+    gpu_pct: Optional[float] = None
+    temp_c: Optional[float] = None
+    if gpu is not None:
+        gpu_pct = gpu.get("utilization_pct")
+        temp_c = gpu.get("temperature_c")
+        if gpu.get("vram_pct") is not None:
+            vram_pct = gpu.get("vram_pct")
+        else:
+            used_mb = gpu.get("vram_used_mb") if gpu.get("vram_used_mb") is not None else gpu.get("allocated_mb")
+            tot_mb = gpu.get("vram_total_mb") if gpu.get("vram_total_mb") is not None else gpu.get("total_mb")
+            if used_mb is not None and tot_mb:
+                vram_pct = round((float(used_mb) / float(tot_mb)) * 100.0, 1)
+
+    global _last_hw_sample_mono
+    now_mono = time.monotonic()
+    with _hardware_history_lock:
+        if not _hardware_history or (now_mono - _last_hw_sample_mono) >= 1.5:
+            _hardware_history.append({
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "cpu_pct": cpu_pct,
+                "ram_pct": ram_pct,
+                "gpu_pct": gpu_pct,
+                "vram_pct": vram_pct,
+                "temp_c": temp_c,
+            })
+            _last_hw_sample_mono = now_mono
+        history = list(_hardware_history)
+
+    return {
+        "cpu": {"percent": cpu_pct, "cores": cpu_cores},
+        "ram": {"used_gb": ram_used_gb, "total_gb": ram_total_gb, "percent": ram_pct},
+        "disk": {"used_gb": disk_used_gb, "total_gb": disk_total_gb, "percent": disk_pct},
+        "gpu": gpu,
+        "history": history,
+    }
+
+
 @router.get("/admin/stats")
 async def get_admin_stats(
     limit: int = Query(25, ge=1, le=200),
@@ -1995,7 +2135,7 @@ async def get_admin_stats(
             logs = conn.execute(
                 """
                 SELECT id, user_id, requested_mode, backend, fallback_used,
-                       fallback_reason, confidence, min_token_prob, latency_ms, success, created_at
+                       fallback_reason, confidence, min_token_prob, latex, latency_ms, success, created_at
                 FROM ocr_logs
                 ORDER BY created_at DESC
                 LIMIT ?
@@ -2053,7 +2193,7 @@ async def get_admin_stats(
                 FROM ocr_logs
                 WHERE latency_ms IS NOT NULL
                 ORDER BY created_at DESC
-                LIMIT 1000
+                LIMIT 100
                 """
             ).fetchall()
     except Exception as exc:
@@ -2086,9 +2226,59 @@ async def get_admin_stats(
         _probe_health(OCR_FALLBACK_URL),
     )
 
+    sys_cfg = get_system_config()
+    ocr_pool = ocr_health.get("pool") if isinstance(ocr_health, dict) else None
+    if (
+        ocr_health.get("reachable")
+        and isinstance(ocr_pool, dict)
+        and (
+            ocr_pool.get("min_workers"),
+            ocr_pool.get("max_workers"),
+            ocr_pool.get("idle_timeout_s"),
+        )
+        != (
+            sys_cfg["keras_min_workers"],
+            sys_cfg["keras_max_workers"],
+            sys_cfg["keras_idle_timeout_s"],
+        )
+    ):
+        asyncio.create_task(_push_keras_pool_config(sys_cfg))
+
     total_req = int(agg["total_req"] or 0) if agg else 0
     ok_req = int(agg["ok_req"] or 0) if agg else 0
     fb_cnt = int(agg["fb_cnt"] or 0) if agg else 0
+
+    all_lats = [float(r["latency_ms"]) for r in lat_rows if r["latency_ms"] is not None]
+    keras_lats = [float(r["latency_ms"]) for r in lat_rows if r["backend"] == "keras" and r["latency_ms"] is not None]
+    qwen_lats = [float(r["latency_ms"]) for r in lat_rows if r["backend"] == "qwen" and r["latency_ms"] is not None]
+
+    active_req_per_s: Optional[float] = None
+    active_burst_count = 0
+    active_burst_running = False
+    parsed_burst: list[tuple[datetime, Optional[float]]] = []
+    for row in lat_rows:
+        raw_ts = row.get("created_at") if isinstance(row, dict) else row["created_at"]
+        try:
+            dt = datetime.fromisoformat(str(raw_ts))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            continue
+        if parsed_burst and (parsed_burst[-1][0] - dt).total_seconds() > 15.0:
+            break
+        lat_val = row.get("latency_ms") if isinstance(row, dict) else row["latency_ms"]
+        parsed_burst.append((dt, float(lat_val) if lat_val is not None else None))
+
+    if parsed_burst:
+        active_burst_count = len(parsed_burst)
+        newest_dt = parsed_burst[0][0]
+        oldest_dt = parsed_burst[-1][0]
+        active_burst_running = (datetime.now(timezone.utc) - newest_dt).total_seconds() <= 10.0
+        span_s = (newest_dt - oldest_dt).total_seconds()
+        if active_burst_count >= 2 and span_s >= 0.5:
+            active_req_per_s = round(active_burst_count / span_s, 2)
+        elif parsed_burst[0][1] and parsed_burst[0][1] > 0:
+            active_req_per_s = round(1000.0 / parsed_burst[0][1], 2)
 
     return {
         "services": {
@@ -2107,9 +2297,12 @@ async def get_admin_stats(
             "qwen_count": int(agg["qwen_cnt"] or 0) if agg else 0,
             "fallback_count": fb_cnt,
             "fallback_rate_pct": round((fb_cnt / total_req * 100.0), 1) if total_req else 0.0,
-            "avg_latency_ms": round(float(agg["avg_lat"]), 1) if agg and agg["avg_lat"] is not None else None,
-            "avg_keras_latency_ms": round(float(agg["avg_keras_lat"]), 1) if agg and agg["avg_keras_lat"] is not None else None,
-            "avg_qwen_latency_ms": round(float(agg["avg_qwen_lat"]), 1) if agg and agg["avg_qwen_lat"] is not None else None,
+            "active_req_per_s": active_req_per_s,
+            "active_burst_count": active_burst_count,
+            "active_burst_running": active_burst_running,
+            "avg_latency_ms": round(sum(all_lats) / len(all_lats), 1) if all_lats else None,
+            "avg_keras_latency_ms": round(sum(keras_lats) / len(keras_lats), 1) if keras_lats else None,
+            "avg_qwen_latency_ms": round(sum(qwen_lats) / len(qwen_lats), 1) if qwen_lats else None,
             "avg_confidence": round(float(agg["avg_conf"]), 4) if agg and agg["avg_conf"] is not None else None,
         },
         "fallback_reasons": {row["fallback_reason"]: int(row["c"]) for row in reason_rows},
@@ -2117,17 +2310,47 @@ async def get_admin_stats(
         "latency_series": [dict(r) for r in lat_rows],
         "users": [dict(r) for r in users_rows],
         "equations": [dict(r) for r in eq_rows],
-        "config": get_system_config(),
+        "config": sys_cfg,
+        "hardware": _get_hardware_stats(ocr_health, fb_health),
     }
 
 
+async def _push_keras_pool_config(cfg: dict[str, Any]) -> None:
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.patch(
+                f"{OCR_SERVICE_URL}/config",
+                json={
+                    "min_workers": cfg["keras_min_workers"],
+                    "max_workers": cfg["keras_max_workers"],
+                    "idle_timeout_s": cfg["keras_idle_timeout_s"],
+                },
+            )
+        if resp.status_code != 200:
+            logger.warning("Failed to push Keras pool config (%s): %s", resp.status_code, resp.text)
+    except Exception as exc:
+        logger.warning("Failed to reach OCR service for pool config update: %s", exc)
+
+
 @router.patch("/admin/config")
-def patch_admin_config(
+async def patch_admin_config(
     body: UpdateSystemConfigRequest,
     _admin: dict[str, Any] = Depends(require_admin),
 ) -> dict[str, Any]:
     updates = body.model_dump(exclude_none=True)
-    return update_system_config(updates)
+    if "keras_min_workers" in updates or "keras_max_workers" in updates:
+        curr = get_system_config()
+        eff_min = updates.get("keras_min_workers", curr["keras_min_workers"])
+        eff_max = updates.get("keras_max_workers", curr["keras_max_workers"])
+        if eff_min > eff_max:
+            raise HTTPException(
+                status_code=400,
+                detail="keras_min_workers não pode ser maior do que keras_max_workers.",
+            )
+    updated = update_system_config(updates)
+    if any(k in updates for k in ("keras_min_workers", "keras_max_workers", "keras_idle_timeout_s")):
+        await _push_keras_pool_config(updated)
+    return updated
 
 
 @router.delete("/admin/logs")
@@ -2154,7 +2377,7 @@ def export_admin_logs_csv(
         rows = conn.execute(
             """
             SELECT id, user_id, requested_mode, backend, fallback_used,
-                   fallback_reason, confidence, min_token_prob, latency_ms, success, created_at
+                   fallback_reason, confidence, min_token_prob, latex, latency_ms, success, created_at
             FROM ocr_logs
             ORDER BY created_at DESC
             """
@@ -2163,7 +2386,7 @@ def export_admin_logs_csv(
     writer = csv.writer(buf)
     writer.writerow([
         "id", "user_id", "requested_mode", "backend", "fallback_used",
-        "fallback_reason", "confidence", "min_token_prob", "latency_ms", "success", "created_at",
+        "fallback_reason", "confidence", "min_token_prob", "latex", "latency_ms", "success", "created_at",
     ])
     for r in rows:
         writer.writerow([
@@ -2175,6 +2398,7 @@ def export_admin_logs_csv(
             _csv_safe(r["fallback_reason"]),
             r["confidence"],
             r["min_token_prob"],
+            _csv_safe(r["latex"]),
             r["latency_ms"],
             r["success"],
             _csv_safe(r["created_at"]),
@@ -2183,6 +2407,41 @@ def export_admin_logs_csv(
         content=buf.getvalue(),
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="ocr_logs.csv"'},
+    )
+
+
+@router.get("/admin/backup")
+def export_admin_backup_json(
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> Response:
+    with closing(get_connection()) as conn:
+        users = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, username, email, created_at FROM users ORDER BY created_at DESC"
+            ).fetchall()
+        ]
+        equations = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, user_id, title, expression, a, b, c, params_json, updated_at
+                FROM equations
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+        ]
+    payload = {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "database_engine": "postgresql" if USE_POSTGRES else "sqlite",
+        "system_config": get_system_config(),
+        "users": users,
+        "equations": equations,
+    }
+    return Response(
+        content=json.dumps(payload, ensure_ascii=False, indent=2),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="projeto_grupo_backup.json"'},
     )
 
 
@@ -2228,11 +2487,13 @@ async def admin_test_ocr(
 @router.get("/admin", response_class=HTMLResponse)
 def admin_dashboard_page() -> HTMLResponse:
     html_content = """<!DOCTYPE html>
-<html lang="pt">
+<html lang="pt-PT">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Administração &amp; Monitorização — Equações 3D RA</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
 <style>
   :root { --bg:#0f172a; --card:#1e293b; --border:#334155; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }
   * { box-sizing:border-box; }
@@ -2268,6 +2529,15 @@ def admin_dashboard_page() -> HTMLResponse:
   .hidden { display:none; }
   .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--ok); margin-right:6px; animation:pulse 1.8s infinite; }
   .dot.paused { background:var(--muted); animation:none; }
+  .tabs { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px; border-bottom:1px solid var(--border); padding-bottom:10px; }
+  .tab-btn { background:transparent; color:var(--muted); border:1px solid var(--border); border-radius:8px; padding:8px 14px; font-weight:600; cursor:pointer; }
+  .tab-btn:hover { color:var(--text); border-color:var(--accent); }
+  .tab-btn.active { background:var(--accent); color:#082f49; border-color:var(--accent); }
+  .legend { display:flex; gap:14px; flex-wrap:wrap; margin-top:8px; font-size:0.8rem; color:var(--muted); }
+  .legend-item { display:inline-flex; align-items:center; gap:6px; }
+  .legend-swatch { width:10px; height:10px; border-radius:2px; display:inline-block; }
+  .math-cell { max-width:260px; overflow-x:auto; white-space:nowrap; }
+  .math-preview { font-size:1.25rem; background:#0b1220; padding:10px 12px; border-radius:8px; border:1px solid var(--border); overflow-x:auto; margin-bottom:6px; }
   @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:.35; } }
 </style>
 </head>
@@ -2275,17 +2545,17 @@ def admin_dashboard_page() -> HTMLResponse:
 <div class="wrap">
   <header>
     <div>
-      <h1>Painel de Administração &amp; Analytics</h1>
+      <h1>Painel de Administração &amp; Analítica</h1>
       <div class="muted">Monitorização de serviços, telemetria OCR (Keras &rarr; Qwen) e configuração remota</div>
     </div>
     <div id="hdrActions" class="hidden" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
       <span class="muted"><span id="liveDot" class="dot"></span><span id="lastUpdate"></span></span>
       <select id="refreshSel" onchange="restartTimer()" style="width:auto;padding:7px 10px;">
-        <option value="2000">Auto: 2s</option>
-        <option value="3000" selected>Auto: 3s</option>
-        <option value="5000">Auto: 5s</option>
-        <option value="10000">Auto: 10s</option>
-        <option value="0">Auto: Pausa</option>
+        <option value="2000">Automático: 2s</option>
+        <option value="3000" selected>Automático: 3s</option>
+        <option value="5000">Automático: 5s</option>
+        <option value="10000">Automático: 10s</option>
+        <option value="0">Automático: Pausa</option>
       </select>
       <button class="sec" onclick="loadStats(true)">Atualizar</button>
       <button class="sec" onclick="logout()">Sair</button>
@@ -2293,50 +2563,110 @@ def admin_dashboard_page() -> HTMLResponse:
   </header>
 
   <form id="loginBox" class="card" style="max-width:420px;margin:40px auto;" onsubmit="event.preventDefault(); login();">
-    <h2 style="margin-top:0;font-size:1.1rem;">Iniciar Sessão (Admin)</h2>
-    <div style="margin-bottom:10px;"><label>Utilizador Admin</label><input id="uId" placeholder="admin" /></div>
-    <div style="margin-bottom:14px;"><label>Password</label><input id="uPw" type="password" placeholder="••••••••" /></div>
+    <h2 style="margin-top:0;font-size:1.1rem;">Iniciar Sessão (Administrador)</h2>
+    <div style="margin-bottom:10px;"><label>Utilizador de Administração</label><input id="uId" placeholder="utilizador" /></div>
+    <div style="margin-bottom:14px;"><label>Palavra-passe</label><input id="uPw" type="password" placeholder="••••••••" /></div>
     <button id="loginBtn" type="submit" style="width:100%;">Entrar</button>
     <div id="loginErr" class="muted" style="color:var(--err);margin-top:8px;"></div>
   </form>
 
   <div id="dash" class="hidden">
     <div id="connBanner" class="banner hidden"></div>
-    <div class="grid" id="healthGrid"></div>
-    <div class="grid" id="kpiGrid"></div>
+    <div class="tabs" role="tablist">
+      <button type="button" class="tab-btn active" data-tab="overview" onclick="switchTab('overview')">Visão Geral</button>
+      <button type="button" class="tab-btn" data-tab="hardware" onclick="switchTab('hardware')">Recursos &amp; GPU</button>
+      <button type="button" class="tab-btn" data-tab="ocr" onclick="switchTab('ocr')">OCR &amp; Modelos</button>
+      <button type="button" class="tab-btn" data-tab="mgmt" onclick="switchTab('mgmt')">Utilizadores &amp; Equações</button>
+    </div>
 
-    <div class="card">
+    <div id="tab-overview" class="tab-panel">
+      <div class="grid" id="healthGrid"></div>
+      <div class="grid" id="kpiGrid"></div>
+      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(380px,1fr));">
+        <div class="card">
+          <h2 style="margin-top:0;font-size:1.05rem;">Latência Recente — Últimos 100 (Keras vs. Qwen)</h2>
+          <div id="latencyChart" class="muted">Sem registos para gráfico.</div>
+        </div>
+        <div class="card">
+          <h2 style="margin-top:0;font-size:1.05rem;">Análise de Motivos de Alternância</h2>
+          <div id="reasonBars" class="muted">Sem eventos de alternância registados.</div>
+        </div>
+      </div>
+    </div>
+
+    <div id="tab-hardware" class="tab-panel hidden">
+      <div class="card" id="hwCard">
+        <h2 style="margin-top:0;font-size:1.05rem;">Recursos do Servidor (CPU · RAM · GPU)</h2>
+        <div class="grid" id="hwGrid" style="margin-bottom:0;"></div>
+      </div>
+      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr));">
+        <div class="card">
+          <h2 style="margin-top:0;font-size:1.05rem;">Histórico de CPU (%)</h2>
+          <div id="hwChartCpu" class="muted">A recolher amostras...</div>
+        </div>
+        <div class="card">
+          <h2 style="margin-top:0;font-size:1.05rem;">Histórico de Memória RAM (%)</h2>
+          <div id="hwChartRam" class="muted">A recolher amostras...</div>
+        </div>
+        <div class="card">
+          <h2 style="margin-top:0;font-size:1.05rem;">Histórico de GPU &amp; VRAM (%)</h2>
+          <div id="hwChartGpu" class="muted">A recolher amostras...</div>
+        </div>
+      </div>
+    </div>
+
+    <div id="tab-ocr" class="tab-panel hidden">
+      <div class="card">
       <h2 style="margin-top:0;font-size:1.05rem;">Configuração Remota do OCR</h2>
       <div class="row">
         <div>
           <label>Modo Padrão</label>
           <select id="cfgMode">
-            <option value="auto">auto (Keras + Fallback Qwen)</option>
-            <option value="keras">keras (apenas Keras)</option>
-            <option value="qwen">qwen (apenas Qwen)</option>
+            <option value="auto">Automático (Keras + Alternância Qwen)</option>
+            <option value="keras">Apenas Keras</option>
+            <option value="qwen">Apenas Qwen</option>
           </select>
         </div>
-        <div><label>Confiança Média Mín. (Keras)</label><input id="cfgMean" type="number" step="0.01" min="0" max="1" /></div>
-        <div><label>Confiança Token Mín. (Keras)</label><input id="cfgMin" type="number" step="0.01" min="0" max="1" /></div>
-        <div><label>Max Aspect Ratio H/W (0=off)</label><input id="cfgHw" type="number" step="0.05" min="0" max="5" /></div>
-        <div><label>Rate Limit OCR (/min)</label><input id="cfgRate" type="number" step="1" min="1" max="300" /></div>
+        <div><label>Limite de Pedidos OCR (/min)</label><input id="cfgRate" type="number" step="1" min="1" max="300" /></div>
         <div style="display:flex;gap:8px;">
-          <button id="saveCfgBtn" onclick="saveConfig()">Guardar Config</button>
+          <button id="saveCfgBtn" onclick="saveConfig()">Guardar Configuração</button>
           <button type="button" class="sec" onclick="resetDefaults()">Repor Padrões</button>
         </div>
       </div>
-      <div id="cfgMsg" class="muted" style="margin-top:8px;"></div>
-    </div>
 
-    <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(380px,1fr));">
-      <div class="card">
-        <h2 style="margin-top:0;font-size:1.05rem;">Latência Recente — Últimos 1000 (Keras vs. Qwen)</h2>
-        <div id="latencyChart" class="muted">Sem registos para gráfico.</div>
+      <div id="kerasPoolRow" style="background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:12px;margin-top:12px;">
+        <div style="font-size:0.86rem;font-weight:700;color:#cbd5e1;margin-bottom:10px;">Gestão Elástica de Instâncias Keras</div>
+        <div class="row">
+          <div><label>Mín. Instâncias Ativas (1–6)</label><input id="cfgKerasMinW" type="number" step="1" min="1" max="6" /></div>
+          <div><label>Máx. Instâncias Elásticas (1–6)</label><input id="cfgKerasMaxW" type="number" step="1" min="1" max="6" /></div>
+          <div><label>Descarregar após Inatividade (seg, 15–3600)</label><input id="cfgKerasIdleS" type="number" step="15" min="15" max="3600" /></div>
+        </div>
       </div>
-      <div class="card">
-        <h2 style="margin-top:0;font-size:1.05rem;">Análise de Motivos de Fallback</h2>
-        <div id="reasonBars" class="muted">Sem eventos de fallback registados.</div>
+
+      <div id="kerasParamsRow" style="background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:12px;margin-top:12px;">
+        <div style="font-size:0.86rem;font-weight:700;color:var(--accent);margin-bottom:10px;">Modelo Keras (DenseNet121 + Transformer)</div>
+        <div class="row">
+          <div><label>Pesquisa em Feixe (1–16)</label><input id="cfgKerasBeam" type="number" step="1" min="1" max="16" /></div>
+          <div><label>TTA (Múltiplas Vistas)</label><select id="cfgKerasTta"><option value="true">Sim (3 vistas)</option><option value="false">Não (1 vista)</option></select></div>
+          <div><label>Limpeza de Imagem RGB</label><select id="cfgKerasClean"><option value="true">Sim</option><option value="false">Não</option></select></div>
+        </div>
+        <div class="row" style="margin-top:10px;">
+          <div id="cfgMeanWrap"><label>Confiança Média Mín. (Alternância)</label><input id="cfgMean" type="number" step="0.01" min="0" max="1" /></div>
+          <div id="cfgMinWrap"><label>Confiança Mín. por Símbolo (Alternância)</label><input id="cfgMin" type="number" step="0.01" min="0" max="1" /></div>
+          <div id="cfgHwWrap"><label>Proporção Máx. Altura/Largura (0=desativado)</label><input id="cfgHw" type="number" step="0.05" min="0" max="5" /></div>
+        </div>
       </div>
+
+      <div id="qwenParamsRow" style="background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:12px;margin-top:12px;">
+        <div style="font-size:0.86rem;font-weight:700;color:#22c55e;margin-bottom:10px;">Modelo Qwen2.5-VL-3B + LoRA</div>
+        <div class="row">
+          <div><label>Pesquisa em Feixe (1–8)</label><input id="cfgQwenBeams" type="number" step="1" min="1" max="8" /></div>
+          <div><label>Máx. de Tokens (16–512)</label><input id="cfgQwenMaxTok" type="number" step="8" min="16" max="512" /></div>
+          <div><label>Penalização de Repetição (1.0–2.0)</label><input id="cfgQwenRepPen" type="number" step="0.05" min="1.0" max="2.0" /></div>
+          <div><label>Limpeza de Imagem RGB</label><select id="cfgQwenClean"><option value="false">Não</option><option value="true">Sim</option></select></div>
+        </div>
+      </div>
+      <div id="cfgMsg" class="muted" style="margin-top:8px;"></div>
     </div>
 
     <div class="card">
@@ -2346,9 +2676,9 @@ def admin_dashboard_page() -> HTMLResponse:
         <div>
           <label>Modo de Teste</label>
           <select id="ocrTestMode">
-            <option value="auto">auto (Router 2 Níveis)</option>
-            <option value="keras">keras (apenas Keras)</option>
-            <option value="qwen">qwen (apenas Qwen)</option>
+            <option value="auto">Automático (2 Níveis)</option>
+            <option value="keras">Apenas Keras</option>
+            <option value="qwen">Apenas Qwen</option>
           </select>
         </div>
         <div><button id="ocrTestBtn" onclick="runOcrTest()">Testar OCR</button></div>
@@ -2361,10 +2691,10 @@ def admin_dashboard_page() -> HTMLResponse:
         <h2 style="margin:0;font-size:1.05rem;">Registos Recentes de OCR</h2>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <select id="fBackend" onchange="renderLogs()" style="width:auto;padding:6px 8px;">
-            <option value="">Backend: Todos</option><option value="keras">keras</option><option value="qwen">qwen</option>
+            <option value="">Motor: Todos</option><option value="keras">keras</option><option value="qwen">qwen</option>
           </select>
           <select id="fFallback" onchange="renderLogs()" style="width:auto;padding:6px 8px;">
-            <option value="">Fallback: Todos</option><option value="1">SIM</option><option value="0">não</option>
+            <option value="">Alternância: Todas</option><option value="1">SIM</option><option value="0">não</option>
           </select>
           <select id="fStatus" onchange="renderLogs()" style="width:auto;padding:6px 8px;">
             <option value="">Estado: Todos</option><option value="1">OK</option><option value="0">ERRO</option>
@@ -2378,15 +2708,18 @@ def admin_dashboard_page() -> HTMLResponse:
       </div>
       <div style="overflow-x:auto;">
         <table>
-          <thead><tr><th>Hora (UTC)</th><th>Modo</th><th>Backend</th><th>Fallback</th><th>Motivo</th><th>Confiança Keras (Méd / Mín)</th><th>Latência</th><th>Estado</th></tr></thead>
+          <thead><tr><th>Hora (UTC)</th><th>Modo</th><th>Motor</th><th>Alternância</th><th>Motivo</th><th>LaTeX</th><th>Confiança Keras (Méd / Mín)</th><th>Latência</th><th>Estado</th></tr></thead>
           <tbody id="logsBody"></tbody>
         </table>
       </div>
     </div>
+    </div>
 
-    <div class="card" style="padding:12px 16px;">
-      <div class="row" style="grid-template-columns:1fr;">
-        <div><label>Pesquisar Utilizadores ou Equações</label><input id="mgmtSearch" oninput="renderMgmt()" placeholder="Filtrar por username, email, título ou expressão..." /></div>
+    <div id="tab-mgmt" class="tab-panel hidden">
+      <div class="card" style="padding:12px 16px;">
+      <div class="row" style="grid-template-columns:1fr auto;">
+        <div><label>Pesquisar Utilizadores ou Equações</label><input id="mgmtSearch" oninput="renderMgmt()" placeholder="Filtrar por utilizador, email, título ou expressão..." /></div>
+        <div><button class="sec" onclick="exportBackupJson()">Exportar Cópia de Segurança (JSON)</button></div>
       </div>
     </div>
 
@@ -2410,6 +2743,7 @@ def admin_dashboard_page() -> HTMLResponse:
         </div>
       </div>
     </div>
+    </div>
   </div>
 </div>
 
@@ -2421,16 +2755,59 @@ let cfgDirty = false;
 let lastStats = null;
 const tok = () => sessionStorage.getItem('admin_jwt') || '';
 
-['cfgMode', 'cfgMean', 'cfgMin', 'cfgHw', 'cfgRate'].forEach(id => {
+function switchTab(tabName) {
+  const valid = ['overview', 'hardware', 'ocr', 'mgmt'];
+  const target = valid.includes(tabName) ? tabName : 'overview';
+  document.querySelectorAll('.tab-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.tab === target);
+  });
+  document.querySelectorAll('.tab-panel').forEach(panel => {
+    panel.classList.toggle('hidden', panel.id !== 'tab-' + target);
+  });
+  sessionStorage.setItem('admin_tab', target);
+}
+
+function updateConfigVisibility() {
+  const mode = (document.getElementById('cfgMode') || {}).value || 'auto';
+  const showKeras = mode === 'auto' || mode === 'keras';
+  const showQwen = mode === 'auto' || mode === 'qwen';
+  const showFallback = mode === 'auto';
+  const toggle = (id, show) => {
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle('hidden', !show);
+  };
+  toggle('kerasPoolRow', showKeras);
+  toggle('kerasParamsRow', showKeras);
+  toggle('qwenParamsRow', showQwen);
+  toggle('cfgMeanWrap', showFallback);
+  toggle('cfgMinWrap', showFallback);
+  toggle('cfgHwWrap', showFallback);
+}
+
+['cfgMode', 'cfgMean', 'cfgMin', 'cfgHw', 'cfgRate', 'cfgKerasBeam', 'cfgKerasTta', 'cfgKerasClean', 'cfgKerasMinW', 'cfgKerasMaxW', 'cfgKerasIdleS', 'cfgQwenBeams', 'cfgQwenMaxTok', 'cfgQwenRepPen', 'cfgQwenClean'].forEach(id => {
   const el = document.getElementById(id);
   if (el) {
     el.addEventListener('input', () => { cfgDirty = true; });
-    el.addEventListener('change', () => { cfgDirty = true; });
+    el.addEventListener('change', () => {
+      cfgDirty = true;
+      if (id === 'cfgMode') updateConfigVisibility();
+    });
   }
 });
+updateConfigVisibility();
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function renderMath(tex, displayMode = false) {
+  if (!tex) return '—';
+  if (window.katex && typeof window.katex.renderToString === 'function') {
+    try {
+      return window.katex.renderToString(String(tex), { throwOnError: false, displayMode: !!displayMode });
+    } catch (e) {}
+  }
+  return `<span style="font-family:ui-monospace,monospace;">${esc(tex)}</span>`;
 }
 
 function formatError(detail, fallback) {
@@ -2448,7 +2825,7 @@ async function login() {
   const username = document.getElementById('uId').value.trim();
   const password = document.getElementById('uPw').value;
   if (!username || !password) {
-    document.getElementById('loginErr').textContent = 'Preencha o utilizador e a password.';
+    document.getElementById('loginErr').textContent = 'Preencha o utilizador e a palavra-passe.';
     return;
   }
   const r = await fetch(BASE + '/admin/login', {
@@ -2493,23 +2870,66 @@ async function loadStats(force = false) {
 
     const ocrOk = !!(s.ocr && s.ocr.reachable && s.ocr.model_loaded);
     const fbOk = !!(s.ocr_fallback && s.ocr_fallback.reachable && s.ocr_fallback.model_loaded);
+    const gpuLine = g => {
+      if (!g || !g.available) return '';
+      const used = (g.vram_used_mb !== null && g.vram_used_mb !== undefined) ? g.vram_used_mb : g.allocated_mb;
+      const tot = (g.vram_total_mb !== null && g.vram_total_mb !== undefined) ? g.vram_total_mb : g.total_mb;
+      return `<div class="muted" style="font-size:.75rem;margin-top:4px;">VRAM: ${used} / ${tot} MB</div>`;
+    };
+    const poolLine = p => {
+      if (!p) return '';
+      return `<div class="muted" style="font-size:.75rem;margin-top:4px;">Instâncias: ${p.loaded}/${p.max_workers} carregadas · ${p.busy} ocupadas · mín. ${p.min_workers}</div>`;
+    };
     document.getElementById('healthGrid').innerHTML = `
-      <div class="card"><div class="muted">API FastAPI</div><div class="kpi">${svcBadge(true, 'ONLINE')}</div></div>
-      <div class="card"><div class="muted">Base de Dados (${esc(s.database.engine)})</div><div class="kpi">${svcBadge(s.database.status==='ok', esc(s.database.status.toUpperCase()))}</div></div>
-      <div class="card"><div class="muted">OCR Primário (${esc(s.ocr.backend || 'keras')})</div><div class="kpi">${svcBadge(ocrOk, ocrOk ? ('READY · ' + esc(s.ocr.device||'')) : 'OFFLINE')}</div></div>
-      <div class="card"><div class="muted">OCR Fallback (${esc(s.ocr_fallback.backend || 'qwen')})</div><div class="kpi">${svcBadge(fbOk, fbOk ? ('READY · ' + esc(s.ocr_fallback.device||'')) : esc(s.ocr_fallback.status || 'OFFLINE'))}</div></div>
+      <div class="card"><div class="muted">API FastAPI</div><div class="kpi">${svcBadge(true, 'ATIVO')}</div></div>
+      <div class="card"><div class="muted">Base de Dados (${esc(s.database.engine)})</div><div class="kpi">${svcBadge(s.database.status==='ok', s.database.status==='ok' ? 'ATIVO' : esc(s.database.status.toUpperCase()))}</div></div>
+      <div class="card"><div class="muted">OCR Primário (${esc(s.ocr.backend || 'keras')})</div><div class="kpi">${svcBadge(ocrOk, ocrOk ? ('PRONTO · ' + esc(s.ocr.device||'')) : 'INATIVO')}</div>${poolLine(s.ocr.pool)}${gpuLine(s.ocr.gpu)}</div>
+      <div class="card"><div class="muted">OCR Alternativo (${esc(s.ocr_fallback.backend || 'qwen')})</div><div class="kpi">${svcBadge(fbOk, fbOk ? ('PRONTO · ' + esc(s.ocr_fallback.device||'')) : 'INATIVO')}</div>${gpuLine(s.ocr_fallback.gpu)}</div>
     `;
 
     const kLat = sum.avg_keras_latency_ms !== null && sum.avg_keras_latency_ms !== undefined ? sum.avg_keras_latency_ms + 'ms' : '—';
     const qLat = sum.avg_qwen_latency_ms !== null && sum.avg_qwen_latency_ms !== undefined ? sum.avg_qwen_latency_ms + 'ms' : '—';
+    const rpsStr = (sum.active_req_per_s !== null && sum.active_req_per_s !== undefined) ? `${Number(sum.active_req_per_s).toFixed(2)} p/s` : '—';
     document.getElementById('kpiGrid').innerHTML = `
       <div class="card"><div class="muted">Utilizadores / Equações</div><div class="kpi">${sum.total_users} / ${sum.total_equations}</div></div>
       <div class="card"><div class="muted">Pedidos OCR (Keras / Qwen)</div><div class="kpi">${sum.total_ocr_requests} <span class="muted">(${sum.keras_count} / ${sum.qwen_count})</span></div></div>
-      <div class="card"><div class="muted">Taxa de Fallback</div><div class="kpi">${sum.fallback_rate_pct}% <span class="muted">(${sum.fallback_count})</span></div></div>
-      <div class="card"><div class="muted">Latência Média (Keras / Qwen)</div><div class="kpi">${kLat} <span class="muted">/ ${qLat}</span></div></div>
+      <div class="card"><div class="muted">Pedidos / seg</div><div class="kpi">${rpsStr}</div></div>
+      <div class="card"><div class="muted">Latência (Keras / Qwen)</div><div class="kpi">${kLat} <span class="muted">/ ${qLat}</span></div></div>
       <div class="card"><div class="muted">Confiança Média Keras</div><div class="kpi">${sum.avg_confidence !== null ? (sum.avg_confidence*100).toFixed(1)+'%' : '—'}</div></div>
     `;
 
+    const hw = d.hardware || {};
+    const barCol = pct => (pct === null || pct === undefined) ? 'var(--accent)' : (pct >= 90 ? 'var(--err)' : (pct >= 75 ? 'var(--warn)' : 'var(--ok)'));
+    const hwMeter = (title, mainVal, pct, sub) => `
+      <div style="background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:12px;">
+        <div class="muted">${esc(title)}</div>
+        <div class="kpi" style="font-size:1.2rem;margin-top:4px;">${esc(mainVal)}</div>
+        ${pct !== null && pct !== undefined ? `<div class="bar-track" style="margin-top:8px;"><div class="bar-fill" style="width:${Math.min(100, Math.max(0, pct))}%;background:${barCol(pct)};"></div></div>` : ''}
+        <div class="muted" style="font-size:.75rem;margin-top:6px;">${esc(sub)}</div>
+      </div>
+    `;
+    const cpu = hw.cpu || {}, ram = hw.ram || {}, disk = hw.disk || {}, gpu = hw.gpu || null;
+    let gpuHtml = hwMeter('GPU', 'Indisponível', null, 'Sem telemetria CUDA');
+    if (gpu && gpu.available) {
+      const gVramUsed = (gpu.vram_used_mb !== null && gpu.vram_used_mb !== undefined) ? gpu.vram_used_mb : gpu.allocated_mb;
+      const gVramTot = (gpu.vram_total_mb !== null && gpu.vram_total_mb !== undefined) ? gpu.vram_total_mb : gpu.total_mb;
+      const gPct = (gpu.vram_pct !== null && gpu.vram_pct !== undefined) ? gpu.vram_pct : (gVramTot ? Math.round(gVramUsed / gVramTot * 1000) / 10 : null);
+      const loadStr = (gpu.utilization_pct !== null && gpu.utilization_pct !== undefined) ? `Carga ${gpu.utilization_pct}%` : 'CUDA ativo';
+      const tempStr = (gpu.temperature_c !== null && gpu.temperature_c !== undefined) ? ` · ${gpu.temperature_c}°C` : '';
+      const pwrStr = (gpu.power_w !== null && gpu.power_w !== undefined) ? ` · ${gpu.power_w}W` : '';
+      gpuHtml = hwMeter(
+        gpu.device_name || 'GPU',
+        `${gVramUsed} / ${gVramTot} MB`,
+        gPct,
+        `${loadStr}${tempStr}${pwrStr}`
+      );
+    }
+    document.getElementById('hwGrid').innerHTML =
+      hwMeter('CPU', cpu.percent !== null && cpu.percent !== undefined ? `${cpu.percent}%` : '—', cpu.percent, `${cpu.cores || 1} vCPUs`) +
+      hwMeter('Memória RAM', ram.used_gb !== null && ram.used_gb !== undefined ? `${ram.used_gb} / ${ram.total_gb} GB` : '—', ram.percent, ram.percent !== null && ram.percent !== undefined ? `${ram.percent}% em uso` : 'psutil indisponível') +
+      gpuHtml;
+
+    renderHardwareChart(hw.history || []);
     renderLatencyChart(d.latency_series || []);
 
     const reasons = Object.entries(d.fallback_reasons || {});
@@ -2520,7 +2940,7 @@ async function loadStats(force = false) {
         <div class="bar-track"><div class="bar-fill" style="width:${(c / maxR * 100).toFixed(1)}%"></div></div>
         <b style="min-width:34px;text-align:right;">${c}</b>
       </div>
-    `).join('') : '<span class="muted">Sem eventos de fallback registados.</span>';
+    `).join('') : '<span class="muted">Sem eventos de alternância registados.</span>';
 
     if (!cfgDirty) {
       document.getElementById('cfgMode').value = cfg.ocr_default_mode;
@@ -2528,6 +2948,17 @@ async function loadStats(force = false) {
       document.getElementById('cfgMin').value = cfg.keras_fallback_min_prob;
       document.getElementById('cfgHw').value = cfg.keras_max_hw_ratio;
       document.getElementById('cfgRate').value = cfg.ocr_rate_limit_per_min;
+      document.getElementById('cfgKerasBeam').value = cfg.keras_beam_size;
+      document.getElementById('cfgKerasTta').value = String(!!cfg.keras_use_tta);
+      document.getElementById('cfgKerasClean').value = String(!!cfg.keras_clean_rgb);
+      document.getElementById('cfgKerasMinW').value = cfg.keras_min_workers;
+      document.getElementById('cfgKerasMaxW').value = cfg.keras_max_workers;
+      document.getElementById('cfgKerasIdleS').value = cfg.keras_idle_timeout_s;
+      document.getElementById('cfgQwenBeams').value = cfg.qwen_num_beams;
+      document.getElementById('cfgQwenMaxTok').value = cfg.qwen_max_new_tokens;
+      document.getElementById('cfgQwenRepPen').value = cfg.qwen_repetition_penalty;
+      document.getElementById('cfgQwenClean').value = String(!!cfg.qwen_clean_rgb);
+      updateConfigVisibility();
     }
 
     renderLogs();
@@ -2541,9 +2972,109 @@ async function loadStats(force = false) {
   }
 }
 
+window._hwCharts = window._hwCharts || {};
+
+function renderHwSvgChart(elId, history, seriesList, showTemp) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  const pts = history || [];
+  window._hwCharts[elId] = { pts, seriesList, showTemp };
+  if (!pts.length) { el.innerHTML = '<span class="muted">A recolher amostras...</span>'; return; }
+  const w = 600, h = 160, padL = 34, padR = 10, padT = 10, padB = 22;
+  const plotW = w - padL - padR, plotH = h - padT - padB;
+  const xFor = i => pts.length === 1 ? padL + plotW / 2 : padL + (i / (pts.length - 1)) * plotW;
+  const yFor = pct => padT + (1 - Math.min(100, Math.max(0, pct)) / 100) * plotH;
+
+  const gridLines = [0, 25, 50, 75, 100].map(v => {
+    const y = yFor(v).toFixed(1);
+    return `<line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="#334155" stroke-dasharray="3,3" stroke-width="1" />` +
+           `<text x="${padL - 5}" y="${parseFloat(y) + 3}" text-anchor="end" fill="#94a3b8" font-size="10">${v}%</text>`;
+  }).join('');
+
+  const buildPoly = (key, color) => {
+    const segments = [];
+    let cur = [];
+    pts.forEach((p, i) => {
+      const val = p[key];
+      if (val !== null && val !== undefined) {
+        cur.push(`${xFor(i).toFixed(1)},${yFor(val).toFixed(1)}`);
+      } else if (cur.length) {
+        segments.push(cur);
+        cur = [];
+      }
+    });
+    if (cur.length) segments.push(cur);
+    return segments.map(seg => {
+      if (seg.length === 1) {
+        const [cx, cy] = seg[0].split(',');
+        return `<circle cx="${cx}" cy="${cy}" r="3" fill="${color}" />`;
+      }
+      return `<polyline fill="none" stroke="${color}" stroke-width="2" points="${seg.join(' ')}" />`;
+    }).join('');
+  };
+
+  const firstTs = (pts[0].ts || '').slice(11, 19);
+  const lastTs = (pts[pts.length - 1].ts || '').slice(11, 19);
+  const legendHtml = seriesList.map(s => `<span class="legend-item"><span class="legend-swatch" style="background:${s.color};"></span>${esc(s.label)} %</span>`).join('');
+  el.innerHTML = `<div class="chart-wrap">
+    <svg id="${elId}_svg" viewBox="0 0 ${w} ${h}" style="width:100%;height:170px;display:block;cursor:crosshair;"
+         onmousemove="onHwChartMove(event,'${elId}')" ontouchmove="onHwChartMove(event,'${elId}')"
+         onmouseleave="hideHwChartTip('${elId}')" ontouchend="hideHwChartTip('${elId}')">
+      ${gridLines}
+      ${seriesList.map(s => buildPoly(s.key, s.color)).join('')}
+      <line id="${elId}_guide" x1="0" y1="${padT}" x2="0" y2="${h - padB}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3,3" style="display:none;" />
+      <text x="${padL}" y="${h - 4}" fill="#94a3b8" font-size="10">${esc(firstTs)}</text>
+      <text x="${w - padR}" y="${h - 4}" text-anchor="end" fill="#94a3b8" font-size="10">${esc(lastTs)} (${pts.length})</text>
+    </svg>
+    <div id="${elId}_tip" class="chart-tip hidden"></div>
+    <div class="legend">${legendHtml}</div>
+  </div>`;
+}
+
+function renderHardwareChart(history) {
+  renderHwSvgChart('hwChartCpu', history, [{key: 'cpu_pct', label: 'CPU', color: '#38bdf8'}], false);
+  renderHwSvgChart('hwChartRam', history, [{key: 'ram_pct', label: 'RAM', color: '#a855f7'}], false);
+  renderHwSvgChart('hwChartGpu', history, [{key: 'gpu_pct', label: 'Carga GPU', color: '#22c55e'}, {key: 'vram_pct', label: 'VRAM', color: '#f59e0b'}], true);
+}
+
+function onHwChartMove(evt, elId) {
+  const meta = (window._hwCharts || {})[elId];
+  const svg = document.getElementById(elId + '_svg');
+  const tip = document.getElementById(elId + '_tip');
+  const guide = document.getElementById(elId + '_guide');
+  if (!meta || !meta.pts.length || !svg || !tip) return;
+  const pts = meta.pts;
+  const clientX = evt.touches ? evt.touches[0].clientX : evt.clientX;
+  const rect = svg.getBoundingClientRect();
+  const relX = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(rect.width, 1)));
+  const idx = Math.min(pts.length - 1, Math.max(0, Math.round(relX * (pts.length - 1))));
+  const p = pts[idx];
+  const padL = 34, padR = 10, plotW = 600 - padL - padR;
+  const gx = pts.length === 1 ? padL + plotW / 2 : padL + (idx / (pts.length - 1)) * plotW;
+  if (guide) {
+    guide.setAttribute('x1', gx.toFixed(1));
+    guide.setAttribute('x2', gx.toFixed(1));
+    guide.style.display = 'block';
+  }
+  const fmt = v => (v !== null && v !== undefined) ? v + '%' : '—';
+  const valsHtml = meta.seriesList.map(s => `${esc(s.label)}: <b>${fmt(p[s.key])}</b>`).join(' · ');
+  const temp = (meta.showTemp && p.temp_c !== null && p.temp_c !== undefined) ? ` · ${p.temp_c}°C` : '';
+  tip.innerHTML = `<b>${esc((p.ts || '').replace('T', ' ').slice(0, 19))} UTC</b><br>${valsHtml}${esc(temp)}`;
+  tip.classList.remove('hidden');
+  const tipLeft = Math.min(Math.max(8, clientX - rect.left + 12), Math.max(8, rect.width - 190));
+  tip.style.left = tipLeft + 'px';
+}
+
+function hideHwChartTip(elId) {
+  const tip = document.getElementById(elId + '_tip');
+  const guide = document.getElementById(elId + '_guide');
+  if (tip) tip.classList.add('hidden');
+  if (guide) guide.style.display = 'none';
+}
+
 function renderLatencyChart(series) {
   const el = document.getElementById('latencyChart');
-  const pts = (series || []).filter(l => l.latency_ms !== null && l.latency_ms !== undefined).slice(0, 1000).reverse();
+  const pts = (series || []).filter(l => l.latency_ms !== null && l.latency_ms !== undefined).slice(0, 100).reverse();
   window._latPts = pts;
   if (!pts.length) { el.innerHTML = '<span class="muted">Sem registos para gráfico.</span>'; return; }
   const maxMs = Math.max(...pts.map(p => p.latency_ms), 1);
@@ -2579,7 +3110,7 @@ function onLatHover(ev, svg) {
     ? (p.confidence * 100).toFixed(1) + '%' + (p.min_token_prob !== null && p.min_token_prob !== undefined ? ' (mín ' + (p.min_token_prob * 100).toFixed(1) + '%)' : '')
     : '—';
   const fb = p.fallback_used ? ('SIM' + (p.fallback_reason ? ' · ' + esc(p.fallback_reason) : '')) : 'não';
-  tip.innerHTML = `<div><b>#${idx + 1}</b> · ${(p.created_at || '').slice(0, 19).replace('T', ' ')} UTC</div><div>Backend: <b>${esc(p.backend)}</b> (${esc(p.requested_mode || 'auto')}) · <b>${p.latency_ms} ms</b></div><div>Confiança Keras: ${conf}</div><div>Fallback: ${fb} · Estado: ${p.success ? 'OK' : 'ERRO'}</div>`;
+  tip.innerHTML = `<div><b>#${idx + 1}</b> · ${(p.created_at || '').slice(0, 19).replace('T', ' ')} UTC</div><div>Motor: <b>${esc(p.backend)}</b> (${esc(p.requested_mode || 'auto')}) · <b>${p.latency_ms} ms</b></div><div>Confiança Keras: ${conf}</div><div>Alternância: ${fb} · Estado: ${p.success ? 'OK' : 'ERRO'}</div>`;
   tip.classList.remove('hidden');
   const flipLeft = relX > rect.width * 0.6;
   tip.style.left = flipLeft ? 'auto' : Math.min(rect.width - 20, relX + 12) + 'px';
@@ -2611,11 +3142,12 @@ function renderLogs() {
       <td><b>${esc(l.backend)}</b></td>
       <td>${l.fallback_used ? '<span class="badge warn">SIM</span>' : 'não'}</td>
       <td class="muted">${esc(l.fallback_reason || '—')}</td>
+      <td class="math-cell" title="${esc(l.latex || '')}">${renderMath(l.latex, false)}</td>
       <td>${l.confidence !== null && l.confidence !== undefined ? ((l.confidence*100).toFixed(1)+'%' + (l.min_token_prob !== null && l.min_token_prob !== undefined ? ' <span class="muted">(mín '+(l.min_token_prob*100).toFixed(1)+'%)</span>' : '')) : '—'}</td>
       <td>${l.latency_ms !== null && l.latency_ms !== undefined ? l.latency_ms+' ms' : '—'}</td>
       <td>${l.success ? '<span class="badge ok">OK</span>' : '<span class="badge err">ERRO</span>'}</td>
     </tr>
-  `).join('') || '<tr><td colspan="8" class="muted">Sem registos correspondentes.</td></tr>';
+  `).join('') || '<tr><td colspan="9" class="muted">Sem registos correspondentes.</td></tr>';
 }
 
 function renderMgmt() {
@@ -2664,6 +3196,16 @@ async function exportLogsCsv() {
   URL.revokeObjectURL(url);
 }
 
+async function exportBackupJson() {
+  const r = await fetch(BASE + '/admin/backup', { headers: {'Authorization': 'Bearer ' + tok()} });
+  if (!r.ok) return;
+  const blob = await r.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = 'projeto_grupo_backup.json'; a.click();
+  URL.revokeObjectURL(url);
+}
+
 async function deleteEq(id, btn) {
   if (!confirm('Eliminar a equação ' + id + '?')) return;
   if (btn) btn.disabled = true;
@@ -2703,7 +3245,7 @@ async function runOcrTest() {
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { outEl.innerHTML = `<span style="color:var(--err);">${esc(formatError(d.detail, 'Erro no OCR'))}</span>`; return; }
     const confStr = d.confidence !== null && d.confidence !== undefined ? `${(d.confidence*100).toFixed(1)}%` + (d.min_token_prob !== null && d.min_token_prob !== undefined ? ` (mín ${(d.min_token_prob*100).toFixed(1)}%)` : '') : '—';
-    outEl.innerHTML = `<div class="mono">${esc(d.latex)}</div><div class="muted" style="margin-top:6px;">Backend: <b>${esc(d.backend)}</b> · Fallback: ${d.fallback_used ? esc(d.fallback_reason || 'sim') : 'não'} · Confiança: ${confStr} · Latência: ${d.latency_ms ?? '—'} ms</div>`;
+    outEl.innerHTML = `<div class="math-preview">${renderMath(d.latex, true)}</div><div class="mono" style="font-size:.8rem;">${esc(d.latex)}</div><div class="muted" style="margin-top:6px;">Motor: <b>${esc(d.backend)}</b> · Alternância: ${d.fallback_used ? esc(d.fallback_reason || 'sim') : 'não'} · Confiança: ${confStr} · Latência: ${d.latency_ms ?? '—'} ms</div>`;
     loadStats(true);
   } finally { btn.disabled = false; }
 }
@@ -2714,8 +3256,19 @@ function resetDefaults() {
   document.getElementById('cfgMin').value = '0.30';
   document.getElementById('cfgHw').value = '0.0';
   document.getElementById('cfgRate').value = '15';
+  document.getElementById('cfgKerasBeam').value = '6';
+  document.getElementById('cfgKerasTta').value = 'true';
+  document.getElementById('cfgKerasClean').value = 'true';
+  document.getElementById('cfgKerasMinW').value = '1';
+  document.getElementById('cfgKerasMaxW').value = '4';
+  document.getElementById('cfgKerasIdleS').value = '120';
+  document.getElementById('cfgQwenBeams').value = '1';
+  document.getElementById('cfgQwenMaxTok').value = '128';
+  document.getElementById('cfgQwenRepPen').value = '1.05';
+  document.getElementById('cfgQwenClean').value = 'false';
+  updateConfigVisibility();
   cfgDirty = true;
-  document.getElementById('cfgMsg').textContent = 'Valores padrão preenchidos. Clique em Guardar Config para aplicar.';
+  document.getElementById('cfgMsg').textContent = 'Valores padrão preenchidos. Clique em Guardar Configuração para aplicar.';
 }
 
 async function saveConfig() {
@@ -2723,12 +3276,28 @@ async function saveConfig() {
   const minP = parseFloat(document.getElementById('cfgMin').value);
   const hw = parseFloat(document.getElementById('cfgHw').value);
   const rate = parseInt(document.getElementById('cfgRate').value, 10);
+  const kBeam = parseInt(document.getElementById('cfgKerasBeam').value, 10);
+  const kMinW = parseInt(document.getElementById('cfgKerasMinW').value, 10);
+  const kMaxW = parseInt(document.getElementById('cfgKerasMaxW').value, 10);
+  const kIdleS = parseInt(document.getElementById('cfgKerasIdleS').value, 10);
+  const qBeams = parseInt(document.getElementById('cfgQwenBeams').value, 10);
+  const qMaxTok = parseInt(document.getElementById('cfgQwenMaxTok').value, 10);
+  const qRepPen = parseFloat(document.getElementById('cfgQwenRepPen').value);
   const msgEl = document.getElementById('cfgMsg');
   if (Number.isNaN(mean) || mean < 0 || mean > 1 || Number.isNaN(minP) || minP < 0 || minP > 1) {
     msgEl.textContent = 'As confianças devem estar entre 0 e 1.'; return;
   }
   if (Number.isNaN(hw) || hw < 0 || hw > 5 || Number.isNaN(rate) || rate < 1 || rate > 300) {
-    msgEl.textContent = 'Aspect ratio (0–5) ou rate limit (1–300) inválido.'; return;
+    msgEl.textContent = 'Proporção (0–5) ou limite de pedidos (1–300) inválido.'; return;
+  }
+  if (Number.isNaN(kBeam) || kBeam < 1 || kBeam > 16 || Number.isNaN(qBeams) || qBeams < 1 || qBeams > 8) {
+    msgEl.textContent = 'Pesquisa em feixe inválida (Keras 1–16, Qwen 1–8).'; return;
+  }
+  if (Number.isNaN(kMinW) || kMinW < 1 || kMinW > 6 || Number.isNaN(kMaxW) || kMaxW < kMinW || kMaxW > 6 || Number.isNaN(kIdleS) || kIdleS < 15 || kIdleS > 3600) {
+    msgEl.textContent = 'Instâncias Keras inválidas (1 <= Mín <= Máx <= 6, Inatividade 15–3600s).'; return;
+  }
+  if (Number.isNaN(qMaxTok) || qMaxTok < 16 || qMaxTok > 512 || Number.isNaN(qRepPen) || qRepPen < 1.0 || qRepPen > 2.0) {
+    msgEl.textContent = 'Máx. de tokens (16–512) ou penalização de repetição (1.0–2.0) inválida.'; return;
   }
   const btn = document.getElementById('saveCfgBtn');
   btn.disabled = true;
@@ -2739,6 +3308,16 @@ async function saveConfig() {
       keras_fallback_min_prob: minP,
       keras_max_hw_ratio: hw,
       ocr_rate_limit_per_min: rate,
+      keras_beam_size: kBeam,
+      keras_use_tta: document.getElementById('cfgKerasTta').value === 'true',
+      keras_clean_rgb: document.getElementById('cfgKerasClean').value === 'true',
+      keras_min_workers: kMinW,
+      keras_max_workers: kMaxW,
+      keras_idle_timeout_s: kIdleS,
+      qwen_num_beams: qBeams,
+      qwen_max_new_tokens: qMaxTok,
+      qwen_repetition_penalty: qRepPen,
+      qwen_clean_rgb: document.getElementById('cfgQwenClean').value === 'true',
     };
     const r = await fetch(BASE + '/admin/config', {
       method: 'PATCH',
@@ -2764,6 +3343,7 @@ function showDash() {
   document.getElementById('loginBox').classList.add('hidden');
   document.getElementById('dash').classList.remove('hidden');
   document.getElementById('hdrActions').classList.remove('hidden');
+  switchTab(sessionStorage.getItem('admin_tab') || 'overview');
   loadStats(true);
   restartTimer();
 }

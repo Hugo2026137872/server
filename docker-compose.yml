@@ -32,7 +32,10 @@ services:
     restart: unless-stopped
     environment:
       OCR_BACKEND: "${OCR_BACKEND:-keras}"
-      OCR_WORKERS: "${KERAS_WORKERS:-4}"
+      OCR_WORKERS: "1"
+      KERAS_MIN_WORKERS: "${KERAS_MIN_WORKERS:-1}"
+      KERAS_MAX_WORKERS: "${KERAS_MAX_WORKERS:-4}"
+      KERAS_IDLE_TIMEOUT_S: "${KERAS_IDLE_TIMEOUT_S:-120}"
       KERAS_MAX_HW_RATIO: "${KERAS_MAX_HW_RATIO:-0.0}"
       KERAS_FALLBACK_MEAN_PROB: "${KERAS_FALLBACK_MEAN_PROB:-0.82}"
       KERAS_FALLBACK_MIN_PROB: "${KERAS_FALLBACK_MIN_PROB:-0.30}"
@@ -102,7 +105,7 @@ services:
       DATABASE_URL: "postgresql://${POSTGRES_USER:-projeto_grupo}:${POSTGRES_PASSWORD:-projeto_grupo_secret}@db:5432/${POSTGRES_DB:-equations}"
       OCR_SERVICE_URL: "http://ocr:8001"
       OCR_FALLBACK_URL: "http://ocr-fallback:8001"
-      OCR_MAX_CONCURRENCY: "${OCR_MAX_CONCURRENCY:-4}"
+      OCR_MAX_CONCURRENCY: "${OCR_MAX_CONCURRENCY:-6}"
       OCR_FALLBACK_CONCURRENCY: "${OCR_FALLBACK_CONCURRENCY:-1}"
       OCR_TIMEOUT_SECONDS: "${OCR_TIMEOUT_SECONDS:-60}"
       JWT_SECRET: "${JWT_SECRET:-change-this-secret-in-production-projeto-grupo}"
