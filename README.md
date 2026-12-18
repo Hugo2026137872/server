@@ -78,7 +78,7 @@ Para expor o servidor na Internet com HTTPS gratuito a partir do próprio PC:
 
 - **Autenticação JWT (`Bearer`):** Registo, início de sessão e validação de sessão (`/auth/register`, `/auth/login`, `/auth/me`).
 - **API Key Pessoal (`eqk_...`):** Gerada no registo e renovável em `/auth/api-key/rotate` para chamadas externas via cabeçalho `X-API-Key` ou corpo JSON (`api_key`).
-- **Persistência em PostgreSQL (ou SQLite):** Tabelas `users` e `equations` com criação e migração automática no arranque (`lifespan`), incluindo a equação padrão `eq_1`.
+- **Persistência em PostgreSQL (ou SQLite):** Tabelas `users`, `equations` e `equation_variables` (suporte normalizado a variáveis arbitrárias) com criação e migração automática no arranque (`lifespan`), incluindo a equação padrão `eq_1`.
 - **Variáveis Dinâmicas:** Deteção automática dos parâmetros não-$(x, y)$ na expressão matemática e atualização parcial ou unitária via `PATCH`/`PUT`.
 - **Tokens Temporários Restritos (`Share Tokens`):** Criação de links/QR codes temporários (`POST /equations/{id}/share`) limitados a uma única equação, a um subconjunto de variáveis escolhido pelo utilizador e com prazo de validade (1 a 1440 minutos), sem expor a `api_key` pessoal.
 - **Página Web de Controlo (`/control`):** Interface web em HTML/JS com sliders dinâmicos por variável e contagem decrescente em tempo real do tempo restante quando acedida com `?token=...`.

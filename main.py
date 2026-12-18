@@ -190,12 +190,19 @@ def _init_db_once() -> None:
                 user_id TEXT NULL,
                 title TEXT NOT NULL,
                 expression TEXT NOT NULL,
-                a DOUBLE PRECISION NOT NULL DEFAULT 1.0,
-                b DOUBLE PRECISION NOT NULL DEFAULT 1.0,
-                c DOUBLE PRECISION NOT NULL DEFAULT 0.0,
-                params_json TEXT NOT NULL DEFAULT '{}',
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS equation_variables (
+                equation_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                value DOUBLE PRECISION NOT NULL,
+                PRIMARY KEY (equation_id, name),
+                FOREIGN KEY (equation_id) REFERENCES equations(id) ON DELETE CASCADE
             )
             """
         )
@@ -204,9 +211,16 @@ def _init_db_once() -> None:
         if USE_POSTGRES:
             conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS api_key_hash TEXT NULL")
             conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS api_key_prefix TEXT NULL")
-            conn.execute(
-                "ALTER TABLE equations ADD COLUMN IF NOT EXISTS params_json TEXT NOT NULL DEFAULT '{}'"
-            )
+            eq_cols = {
+                row["column_name"]
+                for row in conn.execute(
+                    """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'equations'
+                    """
+                ).fetchall()
+            }
         else:
             user_cols = {
                 row["name"]
@@ -217,14 +231,46 @@ def _init_db_once() -> None:
             if "api_key_prefix" not in user_cols:
                 conn.execute("ALTER TABLE users ADD COLUMN api_key_prefix TEXT NULL")
 
-            cols = {
+            eq_cols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(equations)").fetchall()
             }
-            if "params_json" not in cols:
-                conn.execute(
-                    "ALTER TABLE equations ADD COLUMN params_json TEXT NOT NULL DEFAULT '{}'"
+
+        legacy_cols = [c for c in ("a", "b", "c", "params_json") if c in eq_cols]
+        if legacy_cols:
+            select_cols = ", ".join(["id", "expression", *legacy_cols])
+            legacy_rows = conn.execute(f"SELECT {select_cols} FROM equations").fetchall()
+            for r in legacy_rows:
+                raw_params = (
+                    _parse_params_json(r["params_json"])
+                    if "params_json" in legacy_cols
+                    else {}
                 )
+                a_val = float(r["a"]) if "a" in legacy_cols and r["a"] is not None else 1.0
+                b_val = float(r["b"]) if "b" in legacy_cols and r["b"] is not None else 1.0
+                c_val = float(r["c"]) if "c" in legacy_cols and r["c"] is not None else 0.0
+                effective = build_effective_params(
+                    r["expression"],
+                    raw_params,
+                    a_val,
+                    b_val,
+                    c_val,
+                )
+                for var_name, var_val in sorted(effective.items()):
+                    conn.execute(
+                        """
+                        INSERT INTO equation_variables (equation_id, name, value)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(equation_id, name) DO NOTHING
+                        """,
+                        (r["id"], str(var_name).lower(), float(var_val)),
+                    )
+            if USE_POSTGRES:
+                drop_clauses = ", ".join(f"DROP COLUMN IF EXISTS {col}" for col in legacy_cols)
+                conn.execute(f"ALTER TABLE equations {drop_clauses}")
+            else:
+                for col in legacy_cols:
+                    conn.execute(f"ALTER TABLE equations DROP COLUMN {col}")
 
         # Seed default equation 'eq_1' so EquationApiService.getEquation("eq_1") works immediately
         existing = conn.execute(
@@ -234,22 +280,22 @@ def _init_db_once() -> None:
 
         if existing is None:
             now = datetime.now(timezone.utc).isoformat()
-            default_params = json.dumps({"a": 1.2, "b": 3.0, "c": 0.0})
             conn.execute(
                 """
-                INSERT INTO equations (id, user_id, title, expression, a, b, c, params_json, updated_at)
-                VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO equations (id, user_id, title, expression, updated_at)
+                VALUES (?, NULL, ?, ?, ?)
                 """,
                 (
                     DEFAULT_EQUATION_ID,
                     f"z = f(x, y) = {DEFAULT_EXPRESSION}",
                     DEFAULT_EXPRESSION,
-                    1.2,
-                    3.0,
-                    0.0,
-                    default_params,
                     now,
                 ),
+            )
+            _replace_equation_variables(
+                conn,
+                DEFAULT_EQUATION_ID,
+                {"a": 1.2, "b": 3.0, "c": 0.0},
             )
 
         conn.execute(
@@ -817,22 +863,73 @@ def _parse_params_json(raw: Optional[str]) -> dict[str, float]:
     return {}
 
 
-def row_to_equation(row: Any) -> EquationResponse:
-    raw_params = _parse_params_json(row["params_json"] if "params_json" in row.keys() else None)
+def _load_equation_variables(conn: Any, equation_id: str) -> dict[str, float]:
+    rows = conn.execute(
+        """
+        SELECT name, value
+        FROM equation_variables
+        WHERE equation_id = ?
+        ORDER BY name ASC
+        """,
+        (equation_id,),
+    ).fetchall()
+    return {str(r["name"]).lower(): float(r["value"]) for r in rows}
+
+
+def _load_variables_for_equations(conn: Any, equation_ids: list[str]) -> dict[str, dict[str, float]]:
+    if not equation_ids:
+        return {}
+    placeholders = ", ".join("?" for _ in equation_ids)
+    rows = conn.execute(
+        f"""
+        SELECT equation_id, name, value
+        FROM equation_variables
+        WHERE equation_id IN ({placeholders})
+        ORDER BY name ASC
+        """,
+        tuple(equation_ids),
+    ).fetchall()
+    grouped: dict[str, dict[str, float]] = {}
+    for r in rows:
+        grouped.setdefault(str(r["equation_id"]), {})[str(r["name"]).lower()] = float(r["value"])
+    return grouped
+
+
+def _replace_equation_variables(
+    conn: Any,
+    equation_id: str,
+    variables: dict[str, float],
+) -> None:
+    conn.execute("DELETE FROM equation_variables WHERE equation_id = ?", (equation_id,))
+    for name, val in sorted(variables.items()):
+        conn.execute(
+            """
+            INSERT INTO equation_variables (equation_id, name, value)
+            VALUES (?, ?, ?)
+            """,
+            (equation_id, str(name).lower(), float(val)),
+        )
+
+
+def row_to_equation(
+    row: Any,
+    variables: Optional[dict[str, float]] = None,
+) -> EquationResponse:
+    raw_vars = variables or {}
     effective_params = build_effective_params(
         expression=row["expression"],
-        params=raw_params,
-        a=float(row["a"]),
-        b=float(row["b"]),
-        c=float(row["c"]),
+        params=raw_vars,
+        a=raw_vars.get("a", 1.0),
+        b=raw_vars.get("b", 1.0),
+        c=raw_vars.get("c", 0.0),
     )
     return EquationResponse(
         id=row["id"],
         title=row["title"],
         expression=row["expression"],
-        a=float(row["a"]),
-        b=float(row["b"]),
-        c=float(row["c"]),
+        a=effective_params.get("a", 1.0),
+        b=effective_params.get("b", 1.0),
+        c=effective_params.get("c", 0.0),
         params=effective_params,
         pointsOfInterest=[],
         ownerId=row["user_id"],
@@ -1238,7 +1335,8 @@ def list_equations(
             rows = conn.execute(
                 "SELECT * FROM equations WHERE user_id IS NULL ORDER BY updated_at DESC"
             ).fetchall()
-    return [row_to_equation(r) for r in rows]
+        vars_map = _load_variables_for_equations(conn, [r["id"] for r in rows])
+    return [row_to_equation(r, vars_map.get(r["id"], {})) for r in rows]
 
 
 def _verify_owner_or_api_key(
@@ -1283,8 +1381,9 @@ def get_equation(
             raise HTTPException(status_code=404, detail="Equação não encontrada.")
 
         _verify_owner_or_api_key(conn, row, current_user, api_key or x_api_key)
+        eq_vars = _load_equation_variables(conn, row["id"])
 
-    return row_to_equation(row)
+    return row_to_equation(row, eq_vars)
 
 
 @router.post("/equations", response_model=EquationResponse, status_code=status.HTTP_201_CREATED)
@@ -1300,9 +1399,6 @@ def create_equation(
     eq_id = f"eq_{uuid.uuid4().hex[:10]}"
     now = datetime.now(timezone.utc).isoformat()
     effective_params = build_effective_params(expr, body.params, body.a, body.b, body.c)
-    a_val = effective_params.get("a", body.a)
-    b_val = effective_params.get("b", body.b)
-    c_val = effective_params.get("c", body.c)
 
     with closing(get_connection()) as conn:
         conflict = conn.execute(
@@ -1317,25 +1413,22 @@ def create_equation(
 
         conn.execute(
             """
-            INSERT INTO equations (id, user_id, title, expression, a, b, c, params_json, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO equations (id, user_id, title, expression, updated_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
             (
                 eq_id,
                 current_user["id"],
                 title,
                 expr,
-                a_val,
-                b_val,
-                c_val,
-                json.dumps(effective_params),
                 now,
             ),
         )
+        _replace_equation_variables(conn, eq_id, effective_params)
         conn.commit()
         row = conn.execute("SELECT * FROM equations WHERE id = ?", (eq_id,)).fetchone()
 
-    return row_to_equation(row)
+    return row_to_equation(row, effective_params)
 
 
 @router.put("/equations/{equation_id}", response_model=EquationResponse)
@@ -1351,9 +1444,6 @@ def update_equation(
     expr = body.expression.strip()
     now = datetime.now(timezone.utc).isoformat()
     effective_params = build_effective_params(expr, body.params, body.a, body.b, body.c)
-    a_val = effective_params.get("a", body.a)
-    b_val = effective_params.get("b", body.b)
-    c_val = effective_params.get("c", body.c)
 
     with closing(get_connection()) as conn:
         row = conn.execute(
@@ -1371,24 +1461,21 @@ def update_equation(
             title = _validate_equation_title(raw_title)
             conn.execute(
                 """
-                INSERT INTO equations (id, user_id, title, expression, a, b, c, params_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO equations (id, user_id, title, expression, updated_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
                 (
                     equation_id,
                     current_user["id"],
                     title,
                     expr,
-                    a_val,
-                    b_val,
-                    c_val,
-                    json.dumps(effective_params),
                     now,
                 ),
             )
+            _replace_equation_variables(conn, equation_id, effective_params)
             conn.commit()
             created = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
-            return row_to_equation(created)
+            return row_to_equation(created, effective_params)
 
         if current_user is None:
             raise HTTPException(
@@ -1416,15 +1503,16 @@ def update_equation(
         conn.execute(
             """
             UPDATE equations
-            SET title = ?, expression = ?, a = ?, b = ?, c = ?, params_json = ?, updated_at = ?
+            SET title = ?, expression = ?, updated_at = ?
             WHERE id = ?
             """,
-            (title, expr, a_val, b_val, c_val, json.dumps(effective_params), now, equation_id),
+            (title, expr, now, equation_id),
         )
+        _replace_equation_variables(conn, equation_id, effective_params)
         conn.commit()
         updated = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
 
-    return row_to_equation(updated)
+    return row_to_equation(updated, effective_params)
 
 
 # --- Dynamic Non-(x, y) Variables Control API ---
@@ -1451,7 +1539,8 @@ def get_equation_variables(
 ) -> EquationVariablesResponse:
     with closing(get_connection()) as conn:
         row = _get_equation_for_variable_access(conn, equation_id, current_user, api_key or x_api_key)
-    eq = row_to_equation(row)
+        eq_vars = _load_equation_variables(conn, row["id"])
+    eq = row_to_equation(row, eq_vars)
     return EquationVariablesResponse(
         equationId=eq.id,
         title=eq.title,
@@ -1469,12 +1558,13 @@ def create_equation_share_token(
 ) -> ShareTokenResponse:
     with closing(get_connection()) as conn:
         row = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
-    if row is None:
-        raise HTTPException(status_code=404, detail="Equação não encontrada.")
-    if row["user_id"] is not None and row["user_id"] != current_user["id"]:
-        raise HTTPException(status_code=403, detail="Sem permissão para partilhar esta equação.")
+        if row is None:
+            raise HTTPException(status_code=404, detail="Equação não encontrada.")
+        if row["user_id"] is not None and row["user_id"] != current_user["id"]:
+            raise HTTPException(status_code=403, detail="Sem permissão para partilhar esta equação.")
+        eq_vars = _load_equation_variables(conn, row["id"])
 
-    eq = row_to_equation(row)
+    eq = row_to_equation(row, eq_vars)
     if body.allowed_vars is not None:
         requested = {v.strip().lower() for v in body.allowed_vars if v.strip()}
         effective_vars = [k for k in eq.params.keys() if k.lower() in requested]
@@ -1511,7 +1601,8 @@ def _apply_variable_updates(
         else:
             _verify_owner_or_api_key(conn, row, current_user, api_key)
 
-        eq = row_to_equation(row)
+        existing_vars = _load_equation_variables(conn, row["id"])
+        eq = row_to_equation(row, existing_vars)
         merged = dict(eq.params)
         for k, v in updates.items():
             key = k.strip().lower()
@@ -1530,20 +1621,19 @@ def _apply_variable_updates(
                 )
             merged[key] = val
 
-        a_val = merged.get("a", eq.a)
-        b_val = merged.get("b", eq.b)
-        c_val = merged.get("c", eq.c)
+        _validate_vars_count(merged)
         conn.execute(
             """
             UPDATE equations
-            SET a = ?, b = ?, c = ?, params_json = ?, updated_at = ?
+            SET updated_at = ?
             WHERE id = ?
             """,
-            (a_val, b_val, c_val, json.dumps(merged), now, equation_id),
+            (now, equation_id),
         )
+        _replace_equation_variables(conn, equation_id, merged)
         conn.commit()
         updated = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
-    return row_to_equation(updated)
+    return row_to_equation(updated, merged)
 
 
 @router.patch("/equations/{equation_id}/variables", response_model=EquationResponse)
@@ -1613,11 +1703,12 @@ def equation_variables_control_page(
     if cleaned_share:
         with closing(get_connection()) as conn:
             row = conn.execute("SELECT * FROM equations WHERE id = ?", (equation_id,)).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Equação não encontrada.")
+            if row is None:
+                raise HTTPException(status_code=404, detail="Equação não encontrada.")
+            eq_vars = _load_equation_variables(conn, row["id"])
         allowed_vars, exp_ts = decode_share_token_info(cleaned_share, row["id"])
         return _render_control_html(
-            row_to_equation(row),
+            row_to_equation(row, eq_vars),
             initial_api_key="",
             allowed_vars=allowed_vars,
             share_token=cleaned_share,
@@ -1627,8 +1718,9 @@ def equation_variables_control_page(
     effective_key = api_key or x_api_key
     with closing(get_connection()) as conn:
         row = _get_equation_for_variable_access(conn, equation_id, current_user, effective_key)
+        eq_vars = _load_equation_variables(conn, row["id"])
     return _render_control_html(
-        row_to_equation(row),
+        row_to_equation(row, eq_vars),
         effective_key or "",
         allowed_vars=_parse_vars_query(vars),
     )
@@ -1839,7 +1931,8 @@ def get_equation_variables_by_name(
 ) -> EquationVariablesResponse:
     with closing(get_connection()) as conn:
         row = _get_equation_by_username_and_name(conn, username, equation_name, current_user, api_key or x_api_key)
-    eq = row_to_equation(row)
+        eq_vars = _load_equation_variables(conn, row["id"])
+    eq = row_to_equation(row, eq_vars)
     return EquationVariablesResponse(
         equationId=eq.id,
         title=eq.title,
@@ -1967,14 +2060,15 @@ def equation_variables_control_page_by_name(
                 """,
                 (username.strip(), equation_name.strip()),
             ).fetchone()
-        if row is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Equação '{equation_name}' não encontrada para o utilizador '{username}'.",
-            )
+            if row is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Equação '{equation_name}' não encontrada para o utilizador '{username}'.",
+                )
+            eq_vars = _load_equation_variables(conn, row["id"])
         allowed_vars, exp_ts = decode_share_token_info(cleaned_share, row["id"])
         return _render_control_html(
-            row_to_equation(row),
+            row_to_equation(row, eq_vars),
             initial_api_key="",
             allowed_vars=allowed_vars,
             share_token=cleaned_share,
@@ -1984,8 +2078,9 @@ def equation_variables_control_page_by_name(
     effective_key = api_key or x_api_key
     with closing(get_connection()) as conn:
         row = _get_equation_by_username_and_name(conn, username, equation_name, current_user, effective_key)
+        eq_vars = _load_equation_variables(conn, row["id"])
     return _render_control_html(
-        row_to_equation(row),
+        row_to_equation(row, eq_vars),
         effective_key or "",
         allowed_vars=_parse_vars_query(vars),
     )
@@ -2230,6 +2325,8 @@ async def get_admin_stats(
     ocr_pool = ocr_health.get("pool") if isinstance(ocr_health, dict) else None
     if (
         ocr_health.get("reachable")
+        and sys_cfg["ocr_default_mode"] in {"auto", "keras"}
+        and ocr_health.get("model_loaded")
         and isinstance(ocr_pool, dict)
         and (
             ocr_pool.get("min_workers"),
@@ -2315,6 +2412,9 @@ async def get_admin_stats(
     }
 
 
+_mode_sync_lock = asyncio.Lock()
+
+
 async def _push_keras_pool_config(cfg: dict[str, Any]) -> None:
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -2330,6 +2430,35 @@ async def _push_keras_pool_config(cfg: dict[str, Any]) -> None:
             logger.warning("Failed to push Keras pool config (%s): %s", resp.status_code, resp.text)
     except Exception as exc:
         logger.warning("Failed to reach OCR service for pool config update: %s", exc)
+
+
+async def _sync_ocr_backends_for_mode(cfg: dict[str, Any]) -> None:
+    mode = cfg.get("ocr_default_mode", "auto")
+    want_keras = mode in {"auto", "keras"}
+    want_qwen = mode in {"auto", "qwen"}
+    async with _mode_sync_lock:
+        async with httpx.AsyncClient() as client:
+            if not want_keras:
+                try:
+                    await client.post(f"{OCR_SERVICE_URL}/unload", timeout=30.0)
+                except Exception as exc:
+                    logger.warning("Failed to unload Keras OCR: %s", exc)
+            if not want_qwen and OCR_FALLBACK_URL:
+                try:
+                    await client.post(f"{OCR_FALLBACK_URL}/unload", timeout=30.0)
+                except Exception as exc:
+                    logger.warning("Failed to unload Qwen OCR: %s", exc)
+            if want_keras:
+                try:
+                    await client.post(f"{OCR_SERVICE_URL}/load", timeout=120.0)
+                    await _push_keras_pool_config(cfg)
+                except Exception as exc:
+                    logger.warning("Failed to load Keras OCR: %s", exc)
+            if want_qwen and OCR_FALLBACK_URL:
+                try:
+                    await client.post(f"{OCR_FALLBACK_URL}/load", timeout=180.0)
+                except Exception as exc:
+                    logger.warning("Failed to load Qwen OCR: %s", exc)
 
 
 @router.patch("/admin/config")
@@ -2348,7 +2477,9 @@ async def patch_admin_config(
                 detail="keras_min_workers não pode ser maior do que keras_max_workers.",
             )
     updated = update_system_config(updates)
-    if any(k in updates for k in ("keras_min_workers", "keras_max_workers", "keras_idle_timeout_s")):
+    if "ocr_default_mode" in updates:
+        asyncio.create_task(_sync_ocr_backends_for_mode(updated))
+    elif any(k in updates for k in ("keras_min_workers", "keras_max_workers", "keras_idle_timeout_s")) and updated["ocr_default_mode"] in {"auto", "keras"}:
         await _push_keras_pool_config(updated)
     return updated
 
@@ -2425,12 +2556,15 @@ def export_admin_backup_json(
             dict(r)
             for r in conn.execute(
                 """
-                SELECT id, user_id, title, expression, a, b, c, params_json, updated_at
+                SELECT id, user_id, title, expression, updated_at
                 FROM equations
                 ORDER BY updated_at DESC
                 """
             ).fetchall()
         ]
+        vars_map = _load_variables_for_equations(conn, [e["id"] for e in equations])
+        for eq_item in equations:
+            eq_item["variables"] = vars_map.get(eq_item["id"], {})
     payload = {
         "exported_at": datetime.now(timezone.utc).isoformat(),
         "database_engine": "postgresql" if USE_POSTGRES else "sqlite",
@@ -2800,14 +2934,22 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+function normalizeLatexForRender(tex) {
+  const bs = String.fromCharCode(92);
+  const s = String(tex ?? '').split(String.fromCharCode(0x2212)).join('-');
+  const cmds = 'sinh|cosh|tanh|arcsin|arccos|arctan|simeq|triangleleft|triangleright|triangleq|angle|triangle|perp|parallel|sim|cong|approx|equiv|neq|leq|geq|pm|mp|times|div|cdot|circ|sin|cos|tan|cot|sec|csc|log|ln|lim|sum|prod|sqrt|infty|alpha|beta|gamma|delta|theta|lambda|mu|sigma|omega|phi|psi|rho|tau|pi|Delta|Sigma|Omega|Gamma|Theta|Lambda|Phi|Psi|Pi';
+  return s.replace(new RegExp(bs + bs + '(' + cmds + ')(?=[A-Za-z])', 'g'), bs + '$1 ');
+}
+
 function renderMath(tex, displayMode = false) {
   if (!tex) return '—';
+  const norm = normalizeLatexForRender(tex);
   if (window.katex && typeof window.katex.renderToString === 'function') {
     try {
-      return window.katex.renderToString(String(tex), { throwOnError: false, displayMode: !!displayMode });
+      return window.katex.renderToString(norm, { throwOnError: false, displayMode: !!displayMode });
     } catch (e) {}
   }
-  return `<span style="font-family:ui-monospace,monospace;">${esc(tex)}</span>`;
+  return `<span style="font-family:ui-monospace,monospace;">${esc(norm)}</span>`;
 }
 
 function formatError(detail, fallback) {
@@ -2880,11 +3022,16 @@ async function loadStats(force = false) {
       if (!p) return '';
       return `<div class="muted" style="font-size:.75rem;margin-top:4px;">Instâncias: ${p.loaded}/${p.max_workers} carregadas · ${p.busy} ocupadas · mín. ${p.min_workers}</div>`;
     };
+    const ocrBadge = (svc, defName) => {
+      if (!svc || !svc.reachable) return svcBadge(false, 'INATIVO');
+      if (svc.model_loaded) return svcBadge(true, 'PRONTO · ' + esc(svc.device || ''));
+      return '<span class="badge warn">EM ESPERA</span>';
+    };
     document.getElementById('healthGrid').innerHTML = `
       <div class="card"><div class="muted">API FastAPI</div><div class="kpi">${svcBadge(true, 'ATIVO')}</div></div>
       <div class="card"><div class="muted">Base de Dados (${esc(s.database.engine)})</div><div class="kpi">${svcBadge(s.database.status==='ok', s.database.status==='ok' ? 'ATIVO' : esc(s.database.status.toUpperCase()))}</div></div>
-      <div class="card"><div class="muted">OCR Primário (${esc(s.ocr.backend || 'keras')})</div><div class="kpi">${svcBadge(ocrOk, ocrOk ? ('PRONTO · ' + esc(s.ocr.device||'')) : 'INATIVO')}</div>${poolLine(s.ocr.pool)}${gpuLine(s.ocr.gpu)}</div>
-      <div class="card"><div class="muted">OCR Alternativo (${esc(s.ocr_fallback.backend || 'qwen')})</div><div class="kpi">${svcBadge(fbOk, fbOk ? ('PRONTO · ' + esc(s.ocr_fallback.device||'')) : 'INATIVO')}</div>${gpuLine(s.ocr_fallback.gpu)}</div>
+      <div class="card"><div class="muted">OCR Primário (${esc(s.ocr.backend || 'keras')})</div><div class="kpi">${ocrBadge(s.ocr, 'keras')}</div>${poolLine(s.ocr.pool)}${gpuLine(s.ocr.gpu)}</div>
+      <div class="card"><div class="muted">OCR Alternativo (${esc(s.ocr_fallback.backend || 'qwen')})</div><div class="kpi">${ocrBadge(s.ocr_fallback, 'qwen')}</div>${gpuLine(s.ocr_fallback.gpu)}</div>
     `;
 
     const kLat = sum.avg_keras_latency_ms !== null && sum.avg_keras_latency_ms !== undefined ? sum.avg_keras_latency_ms + 'ms' : '—';
