@@ -1,5 +1,5 @@
 param(
-    [string]$ModelRepoPath = "C:/Users/hugoa/Downloads/model-hme100k",
+    [string]$ModelRepoPath = ((Join-Path $env:USERPROFILE "Downloads/model-hme100k") -replace "\\", "/"),
     [ValidateSet("qwen", "keras")]
     [string]$Backend = "qwen",
     [switch]$OpenFirewall,

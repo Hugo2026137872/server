@@ -145,7 +145,7 @@ docker compose up --build -d
    ```
    Reboot if prompted.
 3. **Install Docker Desktop:** Install [Docker Desktop for Windows](https://www.docker.com/products/docker-desktop/) with the **WSL2 backend** enabled, then launch Docker Desktop and wait until it shows *Engine running*.
-4. **Configure `.env`:** Copy `.env.example` to `.env` and ensure `MODEL_REPO_PATH` uses forward slashes (e.g. `MODEL_REPO_PATH=C:/Users/hugoa/Downloads/model-hme100k`).
+4. **Configure `.env`:** Copy `.env.example` to `.env` and ensure `MODEL_REPO_PATH` uses forward slashes (e.g. `MODEL_REPO_PATH=C:/Users/<your-user>/Downloads/model-hme100k`).
 5. **Allow Port `8000` in Windows Firewall (for physical Android phones on Wi-Fi):**
    Run PowerShell as Administrator:
    ```powershell

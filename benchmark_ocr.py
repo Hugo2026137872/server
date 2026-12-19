@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import math
+import os
 import re
 import statistics
 import threading
@@ -18,8 +19,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-DEFAULT_DATA_DIR = Path(r"C:\Users\hugoa\Downloads\model-hme100k\data\hme100k")
-DEFAULT_VOCAB_PATH = Path(r"C:\Users\hugoa\Downloads\model-hme100k\checkpoints\vocabulary.json")
+def _default_model_repo_path(env_file: Path) -> Path:
+    env_val = os.getenv("MODEL_REPO_PATH", "").strip()
+    if env_val:
+        return Path(env_val)
+    env_map = load_env(env_file)
+    if env_map.get("MODEL_REPO_PATH"):
+        return Path(env_map["MODEL_REPO_PATH"])
+    return Path.home() / "Downloads" / "model-hme100k"
+
+
 TOKEN_PATTERN = re.compile(r"\\[a-zA-Z]+|\\[^\s]|[^\s]")
 
 PRESET_CONFIGS: list[dict[str, Any]] = [
@@ -712,8 +721,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--base-url", default="http://localhost:8000")
     parser.add_argument("--env-file", type=Path, default=default_dir / ".env")
-    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
-    parser.add_argument("--vocab-path", type=Path, default=DEFAULT_VOCAB_PATH)
+    parser.add_argument("--data-dir", type=Path, default=None, help="Defaults to $MODEL_REPO_PATH/data/hme100k")
+    parser.add_argument("--vocab-path", type=Path, default=None, help="Defaults to $MODEL_REPO_PATH/checkpoints/vocabulary.json")
     parser.add_argument("--num-images", type=int, default=500)
     parser.add_argument("--start-index", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=3)
@@ -761,12 +770,16 @@ def main() -> None:
     username = env.get("ADMIN_USERNAME", "admin")
     password = env.get("ADMIN_PASSWORD", "admin")
 
-    print(f"Loading {args.num_images} HME100K test images from {args.data_dir} (start={args.start_index})...")
-    samples = load_dataset(args.data_dir, args.start_index, args.num_images)
+    repo_path = _default_model_repo_path(args.env_file)
+    data_dir = args.data_dir if args.data_dir is not None else (repo_path / "data" / "hme100k")
+    vocab_path = args.vocab_path if args.vocab_path is not None else (repo_path / "checkpoints" / "vocabulary.json")
+
+    print(f"Loading {args.num_images} HME100K test images from {data_dir} (start={args.start_index})...")
+    samples = load_dataset(data_dir, args.start_index, args.num_images)
     print(f"Loaded and PNG-encoded {len(samples)} images.")
-    token_pattern = build_token_pattern(args.vocab_path)
-    if args.vocab_path and args.vocab_path.exists():
-        print(f"Using vocabulary-aware LaTeX tokenizer: {args.vocab_path}")
+    token_pattern = build_token_pattern(vocab_path)
+    if vocab_path and vocab_path.exists():
+        print(f"Using vocabulary-aware LaTeX tokenizer: {vocab_path}")
     else:
         print("Vocabulary file not found; falling back to default regex tokenizer.")
 
@@ -790,7 +803,8 @@ def main() -> None:
 
     meta = {
         "base_url": base_url,
-        "data_dir": str(args.data_dir),
+        "data_dir": "HME100K (test)",
+        "vocab_path": "checkpoints/vocabulary.json",
         "start_index": args.start_index,
         "num_images": len(samples),
         "warmup": args.warmup,

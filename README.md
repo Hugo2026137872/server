@@ -114,8 +114,9 @@ python -m venv .venv
 | :--- | :--- | :--- |
 | `MODEL_REPO_PATH` | Caminho para o repositório `model-hme100k` | *(obrigatório no Docker)* |
 | `OCR_BACKEND` | Backend primário de OCR (`keras` ou `qwen`) | `keras` |
-| `KERAS_WORKERS` | Número de workers paralelos no container `ocr` | `4` |
-| `OCR_MAX_CONCURRENCY` | Máximo de pedidos simultâneos da `api` para `ocr` | `4` |
+| `KERAS_MIN_WORKERS` / `KERAS_MAX_WORKERS` | Limites mínimo e máximo de workers elásticos no container `ocr` | `1` / `4` |
+| `KERAS_IDLE_TIMEOUT_S` | Tempo de inatividade (s) antes de descarregar workers extra do Keras | `120` |
+| `OCR_MAX_CONCURRENCY` | Máximo de pedidos simultâneos da `api` para `ocr` | `6` |
 | `OCR_FALLBACK_BACKEND` | Backend de *fallback* no container `ocr-fallback` | `qwen` |
 | `OCR_FALLBACK_CONCURRENCY` | Máximo de pedidos simultâneos para `ocr-fallback` | `1` |
 | `KERAS_FALLBACK_MEAN_PROB` / `KERAS_FALLBACK_MIN_PROB` | Limiares de confiança mínima (média / por token) para aceitar Keras sem *fallback* | `0.82` / `0.30` |
@@ -126,9 +127,23 @@ python -m venv .venv
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | Credenciais do container PostgreSQL | `projeto_grupo` / `projeto_grupo_secret` / `equations` |
 | `JWT_SECRET` | Segredo utilizado para assinar JWTs e *share tokens* | Chave de desenvolvimento (alterar em produção) |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | Credenciais dedicadas do painel `/admin` (isoladas dos utilizadores da app) | `admin` / `admin` |
+| `CORS_ALLOW_ORIGINS` | Origens permitidas para CORS (separadas por vírgula) | `https://<your-subdomain>.duckdns.org,http://localhost:8000` |
 | `DUCKDNS_SUBDOMAIN` / `DUCKDNS_TOKEN` | Subdomínio e token do DuckDNS | *(vazio)* |
 | `DUCKDNS_DOMAIN` | Domínio completo para o Caddy emitir TLS | `localhost` |
 | `HTTP_PORT` / `ADMINER_PORT` | Portas expostas no host para HTTP local e Adminer | `8000` / `8080` |
+
+Exemplo mínimo de `.env` (modelo completo em [`.env.example`](.env.example)):
+
+```env
+MODEL_REPO_PATH=C:/Users/<your-user>/Downloads/model-hme100k
+POSTGRES_PASSWORD=change-me-db-password
+JWT_SECRET=change-me-long-random-secret
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=change-me-admin-password
+DUCKDNS_SUBDOMAIN=
+DUCKDNS_TOKEN=
+DUCKDNS_DOMAIN=localhost
+```
 
 ---
 
