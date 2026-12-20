@@ -8,6 +8,7 @@ COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=app:app main.py ./main.py
+COPY --chown=app:app pde_solver.py ./pde_solver.py
 
 RUN mkdir -p /data && chown -R app:app /data
 

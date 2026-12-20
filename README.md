@@ -137,11 +137,13 @@ DUCKDNS_DOMAIN=localhost
 
 ## Endpoints
 
-### Saúde, OCR, Auth e Admin
+### Saúde, OCR, EDPs, Telemetria, Auth e Admin
 - `GET /health` · `GET /config` · `GET /ocr/health`
 - `POST /ocr/recognize` (`?mode=auto|keras|qwen`, `Bearer`)
+- `POST /pde/solve` (resolve 5 classes canónicas de EDPs em grelha `nx×ny`; devolve HTTP `422` para EDPs não suportadas)
+- `POST /telemetry/pipeline` (registo silencioso de latências *end-to-end*, rate limit `60 req/min/IP`)
 - `POST /auth/register` · `POST /auth/login` · `GET /auth/me` · `POST /auth/api-key/rotate`
-- `GET /admin` · `POST /admin/login` · `GET /admin/stats` · `PATCH /admin/config` · `GET /admin/logs/export` · `DELETE /admin/logs` · `DELETE /admin/equations/{id}`
+- `GET /admin` · `POST /admin/login` · `GET /admin/stats` · `PATCH /admin/config` · `GET /admin/logs/export` · `GET /admin/telemetry/export` · `DELETE /admin/logs` · `DELETE /admin/equations/{id}`
 
 ### Equações, Variáveis e Controlo Web
 - `GET /equations` · `GET /equations/{equation_id}` · `POST /equations` · `PUT/PATCH /equations/{equation_id}` · `DELETE /equations/{equation_id}`
@@ -197,3 +199,22 @@ Medições *end-to-end* via `/admin/ocr/test` (1 worker / 1 imagem de cada vez, 
 - **Melhor equilíbrio Keras:** `beam=6, TTA=on` (`71.60%`, `362.2 ms`, `~1.94 GB` VRAM média / `3.14 GB` pico) supera `beam=16, TTA=on` (que atinge picos de `14.09 GB` e `78%` GPU em expressões longas).
 - **Melhor precisão global:** `Auto Keras+Qwen` (`72.00%`, `96.40%` TokAcc, `4.1%` fallback, `P50 = 352.0 ms`).
 - **Reproduzir:** `python benchmark_ocr.py --num-images 5000` (saída em `benchmark_outputs/benchmark_summary.{md,csv,json}`).
+
+---
+
+## Solver Numérico de EDPs (`pde_solver.py`)
+
+O endpoint `POST /pde/solve` deteta e resolve numericamente **5 classes canónicas de EDPs** (NumPy puro, com suporte a domínios dinâmicos `x_max`/`y_max` e validação contra `NaN`/`Inf` e limites CFL). Expressões não suportadas (ex.: derivadas de ordem ≥3 ou EDPs 2D/mistas como Calor 2D, Onda 2D ou Advecção-Difusão) são rejeitadas com **HTTP `422`**.
+
+### Validação Numérica (1.000 execuções — 200/classe, grelha `48×48`)
+
+| Classe de EDP | OK/Total | MAE Médio | RMSE Médio | L∞ Máx. | Solve Médio (ms) | Solve P95 (ms) | E2E Médio (ms) | E2E P95 (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `heat_1d` (Crank-Nicolson) | 200/200 | 5.35e-05 | 6.47e-05 | 1.36e-04 | 5.22 | 5.69 | 19.18 | 34.56 |
+| `wave_1d` (Diferenças Finitas 2.ª ord.) | 200/200 | 9.33e-05 | 1.31e-04 | 6.59e-04 | 0.61 | 0.87 | 14.93 | 26.85 |
+| `laplace_2d` (SOR Red-Black) | 200/200 | 7.22e-05 | 9.20e-05 | 3.23e-04 | 3.81 | 4.34 | 16.32 | 30.15 |
+| `poisson_2d` (SOR Red-Black) | 200/200 | 2.16e-04 | 2.72e-04 | 9.27e-04 | 4.29 | 4.68 | 18.82 | 31.97 |
+| `advection_1d` (Lax-Wendroff 2.ª ord.) | 200/200 | 4.16e-04 | 9.09e-04 | 8.23e-03 | 0.86 | 1.27 | 15.89 | 28.54 |
+
+- **Telemetria silenciosa:** `POST /telemetry/pipeline` regista latências *end-to-end* (`hmer_ms`, `pde_solve_ms`, `mesh_render_ms`, `total_ms`) na tabela `pipeline_telemetry`, exportável em `/admin/telemetry/export?format=csv|json` (requer sessão `/admin`).
+- **Reproduzir:** `python benchmark_pde_pipeline.py --runs-per-class 200 --no-telemetry` (saída em `benchmark_outputs/pde_validation_summary.{md,csv,json}`).

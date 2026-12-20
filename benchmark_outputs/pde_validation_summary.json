@@ -1,0 +1,111 @@
+{
+  "meta": {
+    "total_runs": 1000,
+    "runs_per_class": 200,
+    "nx": 48,
+    "ny": 48,
+    "errors": 0,
+    "elapsed_s": 17.23,
+    "unsupported_check_status": 422
+  },
+  "results": [
+    {
+      "pde_type": "heat_1d",
+      "ok": 200,
+      "total": 200,
+      "mae_mean": 5.345269372059981e-05,
+      "rmse_mean": 6.46541975851004e-05,
+      "linf_max": 0.00013590237034055708,
+      "solve_mean_ms": 5.218,
+      "solve_p50_ms": 5.125,
+      "solve_p95_ms": 5.692,
+      "e2e_mean_ms": 19.176,
+      "e2e_p50_ms": 19.462,
+      "e2e_p95_ms": 34.559
+    },
+    {
+      "pde_type": "wave_1d",
+      "ok": 200,
+      "total": 200,
+      "mae_mean": 9.327940959635094e-05,
+      "rmse_mean": 0.00013078135271995397,
+      "linf_max": 0.0006591570875378802,
+      "solve_mean_ms": 0.608,
+      "solve_p50_ms": 0.583,
+      "solve_p95_ms": 0.868,
+      "e2e_mean_ms": 14.933,
+      "e2e_p50_ms": 17.595,
+      "e2e_p95_ms": 26.852
+    },
+    {
+      "pde_type": "laplace_2d",
+      "ok": 200,
+      "total": 200,
+      "mae_mean": 7.218645886445337e-05,
+      "rmse_mean": 9.198024495457527e-05,
+      "linf_max": 0.0003232690816117323,
+      "solve_mean_ms": 3.815,
+      "solve_p50_ms": 3.805,
+      "solve_p95_ms": 4.345,
+      "e2e_mean_ms": 16.319,
+      "e2e_p50_ms": 18.133,
+      "e2e_p95_ms": 30.146
+    },
+    {
+      "pde_type": "poisson_2d",
+      "ok": 200,
+      "total": 200,
+      "mae_mean": 0.00021550325145183854,
+      "rmse_mean": 0.0002718093863819581,
+      "linf_max": 0.0009272454629525306,
+      "solve_mean_ms": 4.288,
+      "solve_p50_ms": 4.24,
+      "solve_p95_ms": 4.679,
+      "e2e_mean_ms": 18.818,
+      "e2e_p50_ms": 9.891,
+      "e2e_p95_ms": 31.973
+    },
+    {
+      "pde_type": "advection_1d",
+      "ok": 200,
+      "total": 200,
+      "mae_mean": 0.0004163378474414408,
+      "rmse_mean": 0.0009086680977058042,
+      "linf_max": 0.008233044012494695,
+      "solve_mean_ms": 0.865,
+      "solve_p50_ms": 0.921,
+      "solve_p95_ms": 1.271,
+      "e2e_mean_ms": 15.89,
+      "e2e_p50_ms": 18.007,
+      "e2e_p95_ms": 28.536
+    }
+  ],
+  "telemetry_summary": {
+    "total_records": 1272,
+    "hmer_ms": {
+      "count": 272,
+      "mean_ms": 13510.338,
+      "p50_ms": 19642.3,
+      "p95_ms": 19642.3
+    },
+    "pde_solve_ms": {
+      "count": 1244,
+      "mean_ms": 3.026,
+      "p50_ms": 3.526,
+      "p95_ms": 5.227
+    },
+    "mesh_render_ms": {
+      "count": 272,
+      "mean_ms": 55.06,
+      "p50_ms": 45.516,
+      "p95_ms": 103.747
+    },
+    "total_ms": {
+      "count": 1272,
+      "mean_ms": 2912.559,
+      "p50_ms": 14.467,
+      "p95_ms": 19690.233
+    }
+  },
+  "sample_errors": []
+}

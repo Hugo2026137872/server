@@ -34,6 +34,8 @@ import httpx
 import jwt
 from pydantic import BaseModel, Field
 
+from pde_solver import UnsupportedPdeError, detect_and_parse_pde, is_pde_latex, solve_pde
+
 logger = logging.getLogger(__name__)
 
 DB_PATH = os.getenv(
@@ -67,7 +69,7 @@ CORS_ALLOW_ORIGINS = (
     if not CORS_ALLOW_ORIGINS_RAW or CORS_ALLOW_ORIGINS_RAW == "*"
     else [o.strip() for o in CORS_ALLOW_ORIGINS_RAW.split(",") if o.strip()]
 )
-_ocr_semaphore = asyncio.Semaphore(max(OCR_MAX_CONCURRENCY, 6))
+_ocr_semaphore = asyncio.Semaphore(max(1, OCR_MAX_CONCURRENCY))
 _ocr_fallback_semaphore = asyncio.Semaphore(OCR_FALLBACK_CONCURRENCY)
 
 _rate_limit_lock = threading.Lock()
@@ -334,6 +336,24 @@ def _init_db_once() -> None:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            )
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pipeline_telemetry (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NULL,
+                source TEXT NOT NULL DEFAULT 'android',
+                expression_type TEXT NOT NULL DEFAULT 'explicit',
+                pde_type TEXT NULL,
+                hmer_ms DOUBLE PRECISION NULL,
+                pde_solve_ms DOUBLE PRECISION NULL,
+                mesh_render_ms DOUBLE PRECISION NULL,
+                total_ms DOUBLE PRECISION NULL,
+                device_model TEXT NULL,
+                created_at TEXT NOT NULL
             )
             """
         )
@@ -726,6 +746,12 @@ RESERVED_IDENTIFIERS = {
 
 def extract_variables(expression: str) -> list[str]:
     """Extracts all parameter/variable names other than x, y, z, constants, and math functions."""
+    if is_pde_latex(expression or ""):
+        try:
+            parsed = detect_and_parse_pde(expression)
+            return sorted(str(k).lower() for k in parsed["params"].keys())
+        except UnsupportedPdeError:
+            return []
     tokens = re.findall(r"[A-Za-z][A-Za-z0-9_]*", expression or "")
     found = {
         tok.lower()
@@ -742,11 +768,24 @@ def build_effective_params(
     b: float = 1.0,
     c: float = 0.0,
 ) -> dict[str, float]:
-    normalized = {k.lower(): float(v) for k, v in (params or {}).items()}
+    normalized = {k.lower(): float(v) for k, v in (params or {}).items() if v is not None and math.isfinite(float(v))}
+    if is_pde_latex(expression or ""):
+        try:
+            parsed = detect_and_parse_pde(expression)
+            result: dict[str, float] = {}
+            for name, default_val in sorted(parsed["params"].items()):
+                key = str(name).lower()
+                if key in normalized:
+                    result[key] = normalized[key]
+                else:
+                    result[key] = float(default_val)
+            return result
+        except UnsupportedPdeError:
+            return {}
     var_names = extract_variables(expression)
     if not var_names:
         return {}
-    result: dict[str, float] = {}
+    result = {}
     for name in var_names:
         if name in normalized:
             result[name] = normalized[name]
@@ -1048,6 +1087,14 @@ async def _call_ocr_service(
                     params=params,
                     files={"file": (filename, content, content_type)},
                 )
+                if resp.status_code == 503 and "not loaded" in resp.text.lower():
+                    load_resp = await client.post(f"{url}/load", timeout=120.0)
+                    if load_resp.status_code == 200:
+                        resp = await client.post(
+                            f"{url}/predict",
+                            params=params,
+                            files={"file": (filename, content, content_type)},
+                        )
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
         raise HTTPException(
             status_code=503,
@@ -1213,6 +1260,208 @@ async def recognize_equation(
     return await _execute_ocr_routing(current_user["id"], file, mode, cfg)
 
 
+class PdeSolveRequest(BaseModel):
+    latex: str = Field(..., min_length=1, max_length=500)
+    params: dict[str, float] = Field(default_factory=dict)
+    nx: int = Field(default=48, ge=16, le=96)
+    ny: int = Field(default=48, ge=16, le=96)
+    initial_condition: str = Field(default="sine", max_length=40)
+    boundary_condition: str = Field(default="sine_top", max_length=40)
+    x_max: Optional[float] = Field(default=None, ge=0.2, le=10.0)
+    y_max: Optional[float] = Field(default=None, ge=0.2, le=10.0)
+
+
+class PdeSolveResponse(BaseModel):
+    pde_type: str
+    title: str
+    latex: str
+    method: str
+    x_label: str
+    y_label: str
+    z_label: str
+    x_axis: list[float]
+    y_axis: list[float]
+    z_grid: list[list[float]]
+    params: dict[str, float]
+    initial_condition: str
+    boundary_condition: str
+    solve_ms: float
+
+
+class PipelineTelemetryRequest(BaseModel):
+    source: str = Field(default="android", max_length=40)
+    expression_type: str = Field(default="explicit", max_length=40)
+    pde_type: Optional[str] = Field(default=None, max_length=40)
+    hmer_ms: Optional[float] = Field(default=None, ge=0.0, le=600_000.0)
+    pde_solve_ms: Optional[float] = Field(default=None, ge=0.0, le=600_000.0)
+    mesh_render_ms: Optional[float] = Field(default=None, ge=0.0, le=600_000.0)
+    total_ms: Optional[float] = Field(default=None, ge=0.0, le=600_000.0)
+    device_model: Optional[str] = Field(default=None, max_length=120)
+
+
+def _calc_stage_stats(values: list[float]) -> dict[str, Any]:
+    if not values:
+        return {"count": 0, "mean_ms": None, "p50_ms": None, "p95_ms": None}
+    s = sorted(values)
+    n = len(s)
+
+    def _pct(p: float) -> float:
+        idx = (n - 1) * (p / 100.0)
+        lo = int(math.floor(idx))
+        hi = int(math.ceil(idx))
+        if lo == hi:
+            return s[lo]
+        return s[lo] + (s[hi] - s[lo]) * (idx - lo)
+
+    return {
+        "count": n,
+        "mean_ms": round(sum(s) / n, 3),
+        "p50_ms": round(_pct(50.0), 3),
+        "p95_ms": round(_pct(95.0), 3),
+    }
+
+
+@router.post("/pde/solve", response_model=PdeSolveResponse)
+def solve_pde_endpoint(body: PdeSolveRequest) -> PdeSolveResponse:
+    try:
+        result = solve_pde(
+            latex=body.latex,
+            params=body.params,
+            nx=body.nx,
+            ny=body.ny,
+            initial_condition=body.initial_condition,
+            boundary_condition=body.boundary_condition,
+            x_max=body.x_max,
+            y_max=body.y_max,
+        )
+    except UnsupportedPdeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        logger.warning("PDE solve error: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Não foi possível resolver a EDP: {exc}",
+        ) from exc
+    return PdeSolveResponse(**result)
+
+
+@router.post("/telemetry/pipeline")
+def record_pipeline_telemetry(
+    request: Request,
+    body: PipelineTelemetryRequest,
+    current_user: Optional[dict[str, Any]] = Depends(get_optional_user),
+) -> dict[str, str]:
+    _enforce_rate_limit("telemetry", _get_client_ip(request), max_requests=60, window_seconds=60)
+    rec_id = f"tel_{uuid.uuid4().hex[:12]}"
+    now = datetime.now(timezone.utc).isoformat()
+    with closing(get_connection()) as conn:
+        conn.execute(
+            """
+            INSERT INTO pipeline_telemetry (
+                id, user_id, source, expression_type, pde_type,
+                hmer_ms, pde_solve_ms, mesh_render_ms, total_ms,
+                device_model, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rec_id,
+                current_user["id"] if current_user else None,
+                (body.source or "android").strip()[:40],
+                (body.expression_type or "explicit").strip()[:40],
+                body.pde_type.strip()[:40] if body.pde_type else None,
+                body.hmer_ms,
+                body.pde_solve_ms,
+                body.mesh_render_ms,
+                body.total_ms,
+                body.device_model.strip()[:120] if body.device_model else None,
+                now,
+            ),
+        )
+        conn.commit()
+    return {"status": "ok", "id": rec_id}
+
+
+@router.get("/admin/telemetry/export")
+def export_pipeline_telemetry(
+    format: str = Query(default="csv", pattern="^(csv|json)$"),
+    source: Optional[str] = Query(default=None, max_length=40),
+    _admin: dict[str, Any] = Depends(require_admin),
+) -> Response:
+    with closing(get_connection()) as conn:
+        if source:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, user_id, source, expression_type, pde_type,
+                           hmer_ms, pde_solve_ms, mesh_render_ms, total_ms,
+                           device_model, created_at
+                    FROM pipeline_telemetry
+                    WHERE source = ?
+                    ORDER BY created_at DESC
+                    """,
+                    (source.strip(),),
+                ).fetchall()
+            ]
+        else:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, user_id, source, expression_type, pde_type,
+                           hmer_ms, pde_solve_ms, mesh_render_ms, total_ms,
+                           device_model, created_at
+                    FROM pipeline_telemetry
+                    ORDER BY created_at DESC
+                    """
+                ).fetchall()
+            ]
+
+    if format == "json":
+        summary = {
+            "total_records": len(rows),
+            "hmer_ms": _calc_stage_stats([float(r["hmer_ms"]) for r in rows if r["hmer_ms"] is not None]),
+            "pde_solve_ms": _calc_stage_stats([float(r["pde_solve_ms"]) for r in rows if r["pde_solve_ms"] is not None]),
+            "mesh_render_ms": _calc_stage_stats([float(r["mesh_render_ms"]) for r in rows if r["mesh_render_ms"] is not None]),
+            "total_ms": _calc_stage_stats([float(r["total_ms"]) for r in rows if r["total_ms"] is not None]),
+        }
+        return Response(
+            content=json.dumps({"summary": summary, "records": rows}, ensure_ascii=False, indent=2),
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="pipeline_telemetry.json"'},
+        )
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "id", "user_id", "source", "expression_type", "pde_type",
+        "hmer_ms", "pde_solve_ms", "mesh_render_ms", "total_ms",
+        "device_model", "created_at",
+    ])
+    for r in rows:
+        writer.writerow([
+            _csv_safe(r["id"]),
+            _csv_safe(r["user_id"]),
+            _csv_safe(r["source"]),
+            _csv_safe(r["expression_type"]),
+            _csv_safe(r["pde_type"]),
+            _csv_safe(r["hmer_ms"]),
+            _csv_safe(r["pde_solve_ms"]),
+            _csv_safe(r["mesh_render_ms"]),
+            _csv_safe(r["total_ms"]),
+            _csv_safe(r["device_model"]),
+            _csv_safe(r["created_at"]),
+        ])
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="pipeline_telemetry.csv"'},
+    )
+
+
 # --- Auth Endpoints ---
 
 @router.post("/auth/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
@@ -1346,7 +1595,10 @@ def _verify_owner_or_api_key(
     api_key: Optional[str],
 ) -> None:
     if row["user_id"] is None:
-        return
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sem permissão para alterar variáveis de uma equação pública.",
+        )
     if current_user is not None and row["user_id"] == current_user["id"]:
         return
     cleaned_key = (api_key or "").strip()
@@ -1457,8 +1709,18 @@ def update_equation(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Autenticação obrigatória para criar equações.",
                 )
+            _enforce_rate_limit("create_eq", current_user["id"], max_requests=30, window_seconds=60)
             raw_title = body.title if (body.title and body.title.strip()) else f"z = f(x, y) = {expr}"
             title = _validate_equation_title(raw_title)
+            conflict = conn.execute(
+                "SELECT id FROM equations WHERE user_id = ? AND LOWER(title) = LOWER(?)",
+                (current_user["id"], title),
+            ).fetchone()
+            if conflict is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Já existe uma equação com o nome '{title}'. Escolha outro nome.",
+                )
             conn.execute(
                 """
                 INSERT INTO equations (id, user_id, title, expression, updated_at)
